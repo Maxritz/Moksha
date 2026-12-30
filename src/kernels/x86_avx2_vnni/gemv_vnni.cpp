@@ -115,20 +115,25 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
 
             for (size_t b = 0; b < nb; ++b) {
                 if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
-                // Block-level software prefetch: issue 4 T0 (L1D) prefetches for the
-                // NEXT block's weight rows. The AVX2 maddubs+madd path on Zen3 (no
-                // VNNI) is DRAM-latency-bound: each 32-byte weight load costs ~100ns
-                // while the compute is ~2 cycles. With only 2 threads there are just
-                // 4 independent load chains per thread, so DRAM latency is exposed.
-                // Prefetching one full block ahead (4 rows x 32 bytes = 128 bytes)
-                // gives the hardware a full block-compute window (~40 instructions)
-                // to fetch the next block, hiding latency with only 4 prefetch
-                // instructions per block (vs 16 for per-chunk prefetch).
+                // Block-level software prefetch: issue 8 T0 (L1D) prefetches for the
+                // NEXT block's weight rows, covering 2 chunks (64 bytes) per row.
+                // The AVX2 maddubs+madd path on Zen3 (no VNNI) is DRAM-latency-bound:
+                // each 32-byte weight load costs ~100ns while the compute is ~2 cycles.
+                // With only 2 threads there are just 4 independent load chains per
+                // thread, so DRAM latency is exposed. Prefetching 2 chunks ahead gives
+                // the hardware a larger window to fetch, hiding latency for both the
+                // 2-chunk unroll's chunk A and chunk B loads. 8 prefetches per block
+                // (vs 4 for single-chunk) trades 4 extra instructions for deeper
+                // latency hiding.
                 if (b + 1 < nb) {
                     _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 1].qs + 32), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(wb1[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb1[b + 1].qs + 32), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(wb2[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb2[b + 1].qs + 32), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(wb3[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb3[b + 1].qs + 32), _MM_HINT_T0);
                 }
                 __m256i acc0 = _mm256_setzero_si256();
                 __m256i acc1 = _mm256_setzero_si256();
@@ -248,12 +253,16 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
 
             for (size_t b = 0; b < nb; ++b) {
                 if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
-                // Block-level software prefetch for the NEXT Q8_0 block (32 bytes/row).
-                if (b + 1 < nb) {
+                // Block-level software prefetch for the NEXT 2 Q8_0 blocks (32 bytes/row each).
+                if (b + 2 < nb) {
                     _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 1].qs), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(wb1[b + 1].qs), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(wb2[b + 1].qs), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(wb3[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 2].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb1[b + 2].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb2[b + 2].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb3[b + 2].qs), _MM_HINT_T0);
                 }
                 const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
                 const __m256i p0 = avx2_dpbssd_s8(_mm256_setzero_si256(), load256_maybe_stream(wb0[b].qs, is_cold_stream), xv);
@@ -821,11 +830,13 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
             }
 
             for (size_t sb = 0; sb < nb; ++sb) {
-                // Block-level software prefetch for the NEXT superblock's weight.
+                // Block-level software prefetch for the NEXT 2 superblocks' weights.
                 // Weights are loaded once per superblock and reused across all
-                // batch_m tokens, so a single prefetch per superblock is enough.
-                if (sb + 1 < nb) {
+                // batch_m tokens. Prefetching 2 ahead gives the hardware more time
+                // to fetch the 128-byte qs field before it's needed.
+                if (sb + 2 < nb) {
                     _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 2].qs), _MM_HINT_T0);
                 }
                 // Unpack entire 256-dim Q4_K superblock ONCE across ALL batch_m tokens!
                 const __m128 df_pair = _mm256_castps256_ps128(
@@ -929,9 +940,10 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
             for (size_t t = 0; t < batch_m; ++t) y_batch[t * y_stride + r] = 0.0f;
 
             for (size_t b = 0; b < nb; ++b) {
-                // Block-level software prefetch for the NEXT Q8_0 block.
-                if (b + 1 < nb) {
+                // Block-level software prefetch for the NEXT 2 Q8_0 blocks.
+                if (b + 2 < nb) {
                     _mm_prefetch(reinterpret_cast<const char*>(wb[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb[b + 2].qs), _MM_HINT_T0);
                 }
                 const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(wb[b].d)));
                 if (dw == 0.0f) continue;
