@@ -1242,6 +1242,17 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     // FREEZE ARENA! Zero dynamic allocations permitted on the hot path from here onward!
     arena_.freeze();
     trace::open(hp_);
+
+    // Optional: lock the StaticArena in physical memory so hot weights and workspace
+    // never incur a page fault. On a 32 MB L3 cache Zen 3, keeping the resident
+    // weight slots pinned means they stay cache-resident across decode steps.
+    if (cfg_.mlock_arena && arena_.base() && arena_.capacity() > 0) {
+        if (!pal::vm_lock(arena_.base(), arena_.capacity())) {
+            std::fprintf(stderr,
+                "[moksha] WARNING: --mlock failed (RLIMIT_MEMLOCK too low?). "
+                "Run 'ulimit -l unlimited' or set a higher soft limit. Continuing without locking.\n");
+        }
+    }
     return MOKSHA_OK;
 }
 
@@ -5294,6 +5305,7 @@ void moksha_default_config(moksha_config_t* cfg) {
     cfg->bitplane_sidecar_path   = nullptr;
     cfg->bitplane_tail_threshold = 0.0f;
     cfg->kv_sparse_top_m         = 0;
+    cfg->mlock_arena             = false;
     cfg->loop_count              = 1;
     cfg->loop_mid_layers         = 0;
     cfg->loop_renorm             = false;

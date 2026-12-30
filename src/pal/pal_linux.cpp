@@ -64,6 +64,17 @@ void vm_free(void* ptr, size_t size_bytes) {
     (void)munmap(ptr, aligned);
 }
 
+bool vm_lock(void* ptr, size_t size_bytes) {
+    if (!ptr || size_bytes == 0) return false;
+    // mlock requires page-aligned address and size on Linux.
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    const uintptr_t page_start = addr & ~(static_cast<uintptr_t>(kSectorSize - 1));
+    const uintptr_t end = addr + size_bytes;
+    const size_t lock_len = ((end - page_start) / kSectorSize) * kSectorSize;
+    if (lock_len == 0) return false;
+    return ::mlock(reinterpret_cast<void*>(page_start), lock_len) == 0;
+}
+
 size_t vm_discard(void* ptr, size_t size_bytes) {
     if (!ptr || size_bytes < kSectorSize) return 0;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
