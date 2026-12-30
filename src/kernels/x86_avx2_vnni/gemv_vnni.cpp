@@ -115,47 +115,103 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
 
             for (size_t b = 0; b < nb; ++b) {
                 if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
+                // Block-level software prefetch: issue 4 T0 (L1D) prefetches for the
+                // NEXT block's weight rows. The AVX2 maddubs+madd path on Zen3 (no
+                // VNNI) is DRAM-latency-bound: each 32-byte weight load costs ~100ns
+                // while the compute is ~2 cycles. With only 2 threads there are just
+                // 4 independent load chains per thread, so DRAM latency is exposed.
+                // Prefetching one full block ahead (4 rows x 32 bytes = 128 bytes)
+                // gives the hardware a full block-compute window (~40 instructions)
+                // to fetch the next block, hiding latency with only 4 prefetch
+                // instructions per block (vs 16 for per-chunk prefetch).
+                if (b + 1 < nb) {
+                    _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb1[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb2[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb3[b + 1].qs), _MM_HINT_T0);
+                }
                 __m256i acc0 = _mm256_setzero_si256();
                 __m256i acc1 = _mm256_setzero_si256();
                 __m256i acc2 = _mm256_setzero_si256();
                 __m256i acc3 = _mm256_setzero_si256();
                 int32_t msum0 = 0, msum1 = 0, msum2 = 0, msum3 = 0;
 
-                for (int chunk = 0; chunk < 4; ++chunk) {
-                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64));
-                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64 + 32));
-                    const int32_t bs_lo = x_q8k[b].bsums[4 * chunk + 0] + x_q8k[b].bsums[4 * chunk + 1];
-                    const int32_t bs_hi = x_q8k[b].bsums[4 * chunk + 2] + x_q8k[b].bsums[4 * chunk + 3];
+                // 2-chunk unrolled: load 8 weight chunks (4 rows x 2 chunks) before
+                // processing any, doubling memory-level parallelism from 4 to 8 load
+                // chains. On 2-thread Zen3 (no VNNI) the AVX2 maddubs+madd path is
+                // DRAM-latency-bound; 8 simultaneous load chains hide latency better
+                // than 4. Register budget: 8 weight + 4 activation + 4 accumulator
+                // = 16 YMM (low_mask is rematerialized by the compiler).
+                for (int chunk = 0; chunk < 4; chunk += 2) {
+                    const __m256i x0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64));
+                    const __m256i x1a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64 + 32));
+                    const __m256i x0b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + (chunk + 1) * 64));
+                    const __m256i x1b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + (chunk + 1) * 64 + 32));
+                    const int32_t bs_lo_a = x_q8k[b].bsums[4 * chunk + 0] + x_q8k[b].bsums[4 * chunk + 1];
+                    const int32_t bs_hi_a = x_q8k[b].bsums[4 * chunk + 2] + x_q8k[b].bsums[4 * chunk + 3];
+                    const int32_t bs_lo_b = x_q8k[b].bsums[4 * (chunk + 1) + 0] + x_q8k[b].bsums[4 * (chunk + 1) + 1];
+                    const int32_t bs_hi_b = x_q8k[b].bsums[4 * (chunk + 1) + 2] + x_q8k[b].bsums[4 * (chunk + 1) + 3];
 
-                    uint8_t sc0, m0, sc1, m1;
+                    // --- Load all 8 weight chunks (4 rows x 2 chunks) ---
+                    // Scale/min are scalars (uint8_t), stored per-row in arrays so
+                    // they survive the load-all-then-process reordering.
+                    uint8_t sc0[4], m0[4], sc1[4], m1[4];
+                    uint8_t sc0b[4], m0b[4], sc1b[4], m1b[4];
+                    unpack_k4_sc_min(2 * chunk + 0, wb0[b].scales, &sc0[0], &m0[0]);
+                    unpack_k4_sc_min(2 * chunk + 1, wb0[b].scales, &sc1[0], &m1[0]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 0, wb0[b].scales, &sc0b[0], &m0b[0]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 1, wb0[b].scales, &sc1b[0], &m1b[0]);
+                    const __m256i qp0a = load256_maybe_stream(wb0[b].qs + chunk * 32, is_cold_stream);
+                    const __m256i qp0b = load256_maybe_stream(wb0[b].qs + (chunk + 1) * 32, is_cold_stream);
 
-                    unpack_k4_sc_min(2 * chunk + 0, wb0[b].scales, &sc0, &m0);
-                    unpack_k4_sc_min(2 * chunk + 1, wb0[b].scales, &sc1, &m1);
-                    const __m256i qp0 = load256_maybe_stream(wb0[b].qs + chunk * 32, is_cold_stream);
-                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp0, low_mask), x0), _mm256_set1_epi16(sc0)));
-                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp0, 4), low_mask), x1), _mm256_set1_epi16(sc1)));
-                    msum0 += m0 * bs_lo + m1 * bs_hi;
+                    unpack_k4_sc_min(2 * chunk + 0, wb1[b].scales, &sc0[1], &m0[1]);
+                    unpack_k4_sc_min(2 * chunk + 1, wb1[b].scales, &sc1[1], &m1[1]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 0, wb1[b].scales, &sc0b[1], &m0b[1]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 1, wb1[b].scales, &sc1b[1], &m1b[1]);
+                    const __m256i qp1a = load256_maybe_stream(wb1[b].qs + chunk * 32, is_cold_stream);
+                    const __m256i qp1b = load256_maybe_stream(wb1[b].qs + (chunk + 1) * 32, is_cold_stream);
 
-                    unpack_k4_sc_min(2 * chunk + 0, wb1[b].scales, &sc0, &m0);
-                    unpack_k4_sc_min(2 * chunk + 1, wb1[b].scales, &sc1, &m1);
-                    const __m256i qp1 = load256_maybe_stream(wb1[b].qs + chunk * 32, is_cold_stream);
-                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp1, low_mask), x0), _mm256_set1_epi16(sc0)));
-                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp1, 4), low_mask), x1), _mm256_set1_epi16(sc1)));
-                    msum1 += m0 * bs_lo + m1 * bs_hi;
+                    unpack_k4_sc_min(2 * chunk + 0, wb2[b].scales, &sc0[2], &m0[2]);
+                    unpack_k4_sc_min(2 * chunk + 1, wb2[b].scales, &sc1[2], &m1[2]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 0, wb2[b].scales, &sc0b[2], &m0b[2]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 1, wb2[b].scales, &sc1b[2], &m1b[2]);
+                    const __m256i qp2a = load256_maybe_stream(wb2[b].qs + chunk * 32, is_cold_stream);
+                    const __m256i qp2b = load256_maybe_stream(wb2[b].qs + (chunk + 1) * 32, is_cold_stream);
 
-                    unpack_k4_sc_min(2 * chunk + 0, wb2[b].scales, &sc0, &m0);
-                    unpack_k4_sc_min(2 * chunk + 1, wb2[b].scales, &sc1, &m1);
-                    const __m256i qp2 = load256_maybe_stream(wb2[b].qs + chunk * 32, is_cold_stream);
-                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp2, low_mask), x0), _mm256_set1_epi16(sc0)));
-                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp2, 4), low_mask), x1), _mm256_set1_epi16(sc1)));
-                    msum2 += m0 * bs_lo + m1 * bs_hi;
+                    unpack_k4_sc_min(2 * chunk + 0, wb3[b].scales, &sc0[3], &m0[3]);
+                    unpack_k4_sc_min(2 * chunk + 1, wb3[b].scales, &sc1[3], &m1[3]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 0, wb3[b].scales, &sc0b[3], &m0b[3]);
+                    unpack_k4_sc_min(2 * (chunk + 1) + 1, wb3[b].scales, &sc1b[3], &m1b[3]);
+                    const __m256i qp3a = load256_maybe_stream(wb3[b].qs + chunk * 32, is_cold_stream);
+                    const __m256i qp3b = load256_maybe_stream(wb3[b].qs + (chunk + 1) * 32, is_cold_stream);
 
-                    unpack_k4_sc_min(2 * chunk + 0, wb3[b].scales, &sc0, &m0);
-                    unpack_k4_sc_min(2 * chunk + 1, wb3[b].scales, &sc1, &m1);
-                    const __m256i qp3 = load256_maybe_stream(wb3[b].qs + chunk * 32, is_cold_stream);
-                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp3, low_mask), x0), _mm256_set1_epi16(sc0)));
-                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp3, 4), low_mask), x1), _mm256_set1_epi16(sc1)));
-                    msum3 += m0 * bs_lo + m1 * bs_hi;
+                    // --- Process chunk A (rows 0-3) ---
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp0a, low_mask), x0a), _mm256_set1_epi16(sc0[0])));
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp0a, 4), low_mask), x1a), _mm256_set1_epi16(sc1[0])));
+                    msum0 += m0[0] * bs_lo_a + m1[0] * bs_hi_a;
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp1a, low_mask), x0a), _mm256_set1_epi16(sc0[1])));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp1a, 4), low_mask), x1a), _mm256_set1_epi16(sc1[1])));
+                    msum1 += m0[1] * bs_lo_a + m1[1] * bs_hi_a;
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp2a, low_mask), x0a), _mm256_set1_epi16(sc0[2])));
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp2a, 4), low_mask), x1a), _mm256_set1_epi16(sc1[2])));
+                    msum2 += m0[2] * bs_lo_a + m1[2] * bs_hi_a;
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp3a, low_mask), x0a), _mm256_set1_epi16(sc0[3])));
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp3a, 4), low_mask), x1a), _mm256_set1_epi16(sc1[3])));
+                    msum3 += m0[3] * bs_lo_a + m1[3] * bs_hi_a;
+
+                    // --- Process chunk B (rows 0-3) ---
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp0b, low_mask), x0b), _mm256_set1_epi16(sc0b[0])));
+                    acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp0b, 4), low_mask), x1b), _mm256_set1_epi16(sc1b[0])));
+                    msum0 += m0b[0] * bs_lo_b + m1b[0] * bs_hi_b;
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp1b, low_mask), x0b), _mm256_set1_epi16(sc0b[1])));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp1b, 4), low_mask), x1b), _mm256_set1_epi16(sc1b[1])));
+                    msum1 += m0b[1] * bs_lo_b + m1b[1] * bs_hi_b;
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp2b, low_mask), x0b), _mm256_set1_epi16(sc0b[2])));
+                    acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp2b, 4), low_mask), x1b), _mm256_set1_epi16(sc1b[2])));
+                    msum2 += m0b[2] * bs_lo_b + m1b[2] * bs_hi_b;
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(qp3b, low_mask), x0b), _mm256_set1_epi16(sc0b[3])));
+                    acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(qp3b, 4), low_mask), x1b), _mm256_set1_epi16(sc1b[3])));
+                    msum3 += m0b[3] * bs_lo_b + m1b[3] * bs_hi_b;
                 }
 
                 __m128i dot4;
@@ -192,6 +248,13 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
 
             for (size_t b = 0; b < nb; ++b) {
                 if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                // Block-level software prefetch for the NEXT Q8_0 block (32 bytes/row).
+                if (b + 1 < nb) {
+                    _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb1[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb2[b + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb3[b + 1].qs), _MM_HINT_T0);
+                }
                 const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
                 const __m256i p0 = avx2_dpbssd_s8(_mm256_setzero_si256(), load256_maybe_stream(wb0[b].qs, is_cold_stream), xv);
                 const __m256i p1 = avx2_dpbssd_s8(_mm256_setzero_si256(), load256_maybe_stream(wb1[b].qs, is_cold_stream), xv);
@@ -758,6 +821,12 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
             }
 
             for (size_t sb = 0; sb < nb; ++sb) {
+                // Block-level software prefetch for the NEXT superblock's weight.
+                // Weights are loaded once per superblock and reused across all
+                // batch_m tokens, so a single prefetch per superblock is enough.
+                if (sb + 1 < nb) {
+                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 1].qs), _MM_HINT_T0);
+                }
                 // Unpack entire 256-dim Q4_K superblock ONCE across ALL batch_m tokens!
                 const __m128 df_pair = _mm256_castps256_ps128(
                     _mm256_cvtph_ps(_mm_setr_epi16(wb[sb].d, wb[sb].dmin, 0, 0, 0, 0, 0, 0)));
@@ -860,6 +929,10 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
             for (size_t t = 0; t < batch_m; ++t) y_batch[t * y_stride + r] = 0.0f;
 
             for (size_t b = 0; b < nb; ++b) {
+                // Block-level software prefetch for the NEXT Q8_0 block.
+                if (b + 1 < nb) {
+                    _mm_prefetch(reinterpret_cast<const char*>(wb[b + 1].qs), _MM_HINT_T0);
+                }
                 const float dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(wb[b].d)));
                 if (dw == 0.0f) continue;
                 const __m256i ws = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qs));

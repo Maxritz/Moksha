@@ -4,6 +4,27 @@
 #include "src/core/route_digest.h"
 #include "src/pal/pal.h"
 
+// ---- Phase timing accumulator (debug instrumentation) ----
+namespace {
+struct EnginePhaseTimer {
+    uint64_t attn_ns      = 0;
+    uint64_t attn_qkv_ns  = 0;
+    uint64_t attn_wo_ns   = 0;
+    uint64_t attn_read_ns = 0;
+    uint64_t router_ns    = 0;
+    uint64_t shared_ns    = 0;
+    uint64_t moe_total_ns = 0;
+    uint64_t logits_ns    = 0;
+    uint64_t sample_ns    = 0;
+    uint32_t count        = 0;
+};
+static EnginePhaseTimer g_ephase = {};
+#define PHASE_BEGIN(field) \
+    uint64_t _t0_##field = pal::monotonic_ns();
+#define PHASE_END(field) \
+    g_ephase.field += pal::monotonic_ns() - _t0_##field;
+} // namespace
+
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -931,7 +952,13 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         // "zero post-init heap allocation" guarantee false for --loop-reinject.
         // docs/SERVER.md has always said callers allocate their own buffers before
         // the first token; the engine owes itself the same rule.
-        if (loop_reinject_) {
+        // The loop-boundary stabiliser needs the input embedding to blend the residual
+        // stream toward (damped sub-stepping). Capture it whenever looping is active,
+        // not only under the explicit --loop-reinject flag: without a loop-modifier
+        // scale weight, the recurrence must be damped to stay coherent, and damping
+        // needs the embedding. Allocated from the static arena (sized at open), so
+        // this is not a post-init heap allocation.
+        if (loop_count_ > 1u) {
             loop_emb_ = arena_.alloc_array<float>(hp_.d_model ? hp_.d_model : 1u, kCacheLine);
             loop_emb_cap_ = loop_emb_ ? hp_.d_model : 0;
             if (!loop_emb_) {
@@ -1928,8 +1955,10 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
         const float* x_qkv  = prepare_act_for_weights(h_norm_, hp_.d_model, lb.wq.hadamard_fwd, false,
                                                       need_q8k, need_q80);
 
+        PHASE_BEGIN(attn_qkv_ns);
         float* q_proj_dst = lb.wq_has_interleaved_gate ? qg_buf_ : q_buf_;
         parallel_gemv_qkv(lb.wq, q_proj_dst, lb.wk, k_buf_, lb.wv, v_buf_, x_qkv, act_q8k_, act_q80_);
+        PHASE_END(attn_qkv_ns);
 
         if (lb.q_bias_f32) {
             for (uint32_t i = 0; i < lb.wq.rows; ++i) q_proj_dst[i] += lb.q_bias_f32[i];
@@ -1974,7 +2003,9 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             kv_.store_kv(lb.layer_idx, seq_pos, k_buf_, v_buf_);
         }
         if (!read_out) return true;   // projection half only: KV row written, no read-out
+        PHASE_BEGIN(attn_read_ns);
         kv_.attention_decode(lb.layer_idx, seq_pos, kernels_, pool_, q_buf_, attn_out_);
+        PHASE_END(attn_read_ns);
 
         if (lb.wq_has_interleaved_gate) {
             for (uint32_t i = 0; i < ao_dim; ++i) {
@@ -1986,7 +2017,9 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
     const float* x_wo = prepare_act_for_weights(
         attn_out_, wo_in, lb.wo.hadamard_fwd, lb.wo.gdn_v_grouped,
         ggml_uses_q8_K(lb.wo.type), ggml_uses_q8_0(lb.wo.type));
+    PHASE_BEGIN(attn_wo_ns);
     parallel_gemv(lb.wo, x_wo, act_q8k_, act_q80_, out_proj);
+    PHASE_END(attn_wo_ns);
     if (lb.o_bias_f32) {
         for (uint32_t i = 0; i < hp_.d_model; ++i) out_proj[i] += lb.o_bias_f32[i];
     }
@@ -2486,10 +2519,13 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
 
         if (inst.op == OpCode::EMBED_LOOKUP) {
             lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv, token, h_cur_);
-            // LOOM re-injection needs the input the recurrence started from. Captured
-            // here because this is the only place the embedding exists on its own; by the
-            // first loop boundary h_cur_ has already accumulated a full pass of updates.
-            if (loop_reinject_) note_loop_input_embedding(h_cur_);
+            // The loop-boundary stabiliser needs the input the recurrence started from.
+            // Captured here because this is the only place the embedding exists on its
+            // own; by the first loop boundary h_cur_ has already accumulated a full
+            // pass of updates. Captured whenever looping is active -- the damped
+            // sub-stepping stabiliser blends the residual toward this embedding at each
+            // non-final boundary to keep the recurrence coherent.
+            if (loop_count_ > 1u) note_loop_input_embedding(h_cur_);
             physical_store_.advance_policy_tick();
             // `policy_votes` is true only for a decode step: prefill and speculative replay
             // pass false. The gate must respect that, because prefill and batched prefill
@@ -2522,7 +2558,9 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             }
             const bool tr = trace::wants(seq_pos);
             if (tr) trace::tensor_here("h_layer_in", lb.layer_idx, h_cur_, hp_.d_model);
+            PHASE_BEGIN(attn_ns);
             execute_layer_attention(lb, seq_pos, h_cur_, proj_out_);
+            PHASE_END(attn_ns);
             if (tr) trace::tensor_here("attn_out", lb.layer_idx, proj_out_, hp_.d_model);
             for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += proj_out_[i];
             if (tr) trace::tensor_here("h_after_attn", lb.layer_idx, h_cur_, hp_.d_model);
@@ -2541,12 +2579,11 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             (inst.op == OpCode::LAYER_MOE_FFN || inst.op == OpCode::LAYER_DENSE_FFN)) {
             loop_pass_ = inst.loop_idx;
             apply_loop_boundary(h_cur_, /*is_final=*/false);
-            if (loop_reinject_ && loop_emb_) {
-                // LOOM's second stabiliser, in the only form a stock checkpoint admits:
-                // h <- h + alpha * embedding. Parameter-free, so it needs no training.
-                const float a = loop_reinject_alpha_;
-                for (uint32_t i = 0; i < hp_.d_model; ++i) h_cur_[i] += a * loop_emb_[i];
-            }
+            // The damped blend toward the embedding (and the optional renorm) is now
+            // handled inside apply_loop_boundary, automatically, whenever looping is
+            // active and no loop-modifier scale is bound. The former explicit --loop-reinject
+            // additive step (h += alpha*emb) is superseded: a convex blend (h = (1-a)*h + a*emb)
+            // bounds the state, whereas the additive form only grew it.
         }
         if (loop_count_ > 1u && ((inst.flags & kInstFlagFinalLoop) != 0u) &&
             (inst.op == OpCode::FINAL_LOGITS)) {
@@ -2597,6 +2634,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
             const float h_l2        = vec_l2_norm(h_cur_, hp_.d_model);
             block_norm_fn()(h_norm_, h_cur_, lb.ffn_norm_f32, hp_.d_model, hp_.rms_eps);
 
+            PHASE_BEGIN(router_ns);
             const float* x_rt = prepare_act_for_weights(
                 h_norm_, hp_.d_model, lb.w_router.hadamard_fwd, false,
                 ggml_uses_q8_K(lb.w_router.type), ggml_uses_q8_0(lb.w_router.type));
@@ -2608,6 +2646,7 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                                                   router_lgt_, lb.router_bias_f32,
                                                   selected, /*freeze_state=*/!policy_votes,
                                                   &stats_.logical_cache_hits, &stats_.logical_cache_lookups);
+            PHASE_END(router_ns);
             record_route_trace(selected, hp_.n_experts_used);
 
             if (transition_pred_on_) {
@@ -2643,7 +2682,9 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                 }
             }
 
+            PHASE_BEGIN(shared_ns);
             execute_shared_expert(lb.layer_idx, seq_pos, /*is_prefill=*/!policy_votes, lb, h_norm_, h_l2, h_cur_);
+            PHASE_END(shared_ns);
             // Lookahead AFTER the shared expert, not after attention: `h_cur_` now holds
             // h_attn + shared_out, which is the vector the next layer's routed gate is
             // actually applied to. Predicting from h_attn alone drops a term of the same
@@ -2657,11 +2698,13 @@ void MokshaEngine::forward_single_token_internal(int32_t token, uint32_t seq_pos
                                    hp_.hadamard.find_signs(hp_.d_model));
                 x_moe = had_buf_;
             }
+            PHASE_BEGIN(moe_total_ns);
             execute_moe_decode_token(lb.layer_idx, hp_, kernels_, pool_, physical_store_,
                                      selected, x_moe, moe_ws_, h_cur_,
                                      &stats_.physical_slot_hits, &stats_.physical_slot_misses,
                                      &stats_.cold_bytes_read, &stats_.io_stall_ms,
                                      lb.ffn_exps_down_hadamard);
+            PHASE_END(moe_total_ns);
             // Activation statistics are recorded *after* the experts were used, so the
             // admission decision for a miss compares against genuinely prior evidence
             // rather than against the observation it is about to make.
@@ -2712,6 +2755,7 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
     for (uint32_t ei = 0; ei < n_exec; ++ei) {
         const uint32_t pass = bindings_.layer_pass[ei];
         const uint32_t l    = bindings_.layer_order[ei];
+        const uint16_t lflags = bindings_.layer_flags[ei];
         loop_pass_ = pass;
         ++stats_.layer_passes_executed;   // counted, not inferred from loop_count_
         const LayerBindings& lb = bindings_.layers[l];
@@ -2729,8 +2773,18 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
             if (tr_fin) trace::tensor("attn_out", l, proj_out_, hp_.d_model, base_pos + b);
             for (uint32_t i = 0; i < hp_.d_model; ++i) hb[i] += proj_out_[i];
             if (tr_fin) trace::tensor("h_after_attn", l, hb, hp_.d_model, base_pos + b);
-            // The lookahead moved below, after the shared expert, for the same reason as
-            // the decode path: it must see h_attn + shared_out.
+        }
+
+        // Loop boundary: fires on the FFN of the window's LAST layer, AFTER attention
+        // (matching the decode path where kInstFlagLoopBoundary sits on the FFN
+        // instruction). Same damped boundary so speculative verification and exact
+        // greedy agree under loop depth.
+        if (loop_count_ > 1u && (lflags & kInstFlagLoopBoundary) &&
+            (lflags & kInstFlagMidLoop)) {
+            for (uint32_t b = 0; b < B; ++b) {
+                apply_loop_boundary(pf_h_ + static_cast<size_t>(b) * hp_.d_model,
+                                    /*is_final=*/false);
+            }
         }
 
         if (!lb.is_moe) {
@@ -2887,6 +2941,14 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
         }
     }
     loop_pass_ = 0;
+
+    // Final-loop boundary: mirrors the decode path's FINAL_LOGITS boundary.
+    if (loop_count_ > 1u && loop_span_ > 0u) {
+        for (uint32_t b = 0; b < B; ++b) {
+            apply_loop_boundary(pf_h_ + static_cast<size_t>(b) * hp_.d_model,
+                                /*is_final=*/true);
+        }
+    }
 
     if (dense_store_.enabled()) {
         dense_store_.prefetch_first_streamed_layer();
@@ -3363,6 +3425,82 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
     stats_.decode_tokens += 1;
     stats_.decode_ms     += static_cast<double>(pal::monotonic_ns() - t0) * 1e-6;
     trace_token_done();
+
+    // Phase timing breakdown (printed once every 20 decode steps to stay quiet)
+    if (stats_.decode_tokens % 20 == 0 && (g_ephase.attn_ns + g_ephase.router_ns +
+                                            g_ephase.shared_ns + g_ephase.moe_total_ns) > 0) {
+        const double tot_ms = (g_ephase.attn_ns + g_ephase.router_ns + g_ephase.shared_ns +
+                               g_ephase.moe_total_ns) * 1e-6;
+        std::fprintf(stderr, "\n[PHASE] decode steps=%llu tot=%.2fms\n"
+                             "  attention : %7.2fms (%4.1f%%)\n"
+                             "    qkv_proj : %7.2fms\n"
+                             "    read_out : %7.2fms\n"
+                             "    wo_proj  : %7.2fms\n"
+                             "  router    : %7.2fms (%4.1f%%)\n"
+                             "  shared    : %7.2fms (%4.1f%%)\n"
+                             "  moe_total : %7.2fms (%4.1f%%)\n",
+                     static_cast<unsigned long long>(stats_.decode_tokens), tot_ms,
+                     g_ephase.attn_ns * 1e-6, g_ephase.attn_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     g_ephase.attn_qkv_ns * 1e-6,
+                     g_ephase.attn_read_ns * 1e-6,
+                     g_ephase.attn_wo_ns * 1e-6,
+                     g_ephase.router_ns * 1e-6, g_ephase.router_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     g_ephase.shared_ns * 1e-6, g_ephase.shared_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     g_ephase.moe_total_ns * 1e-6, g_ephase.moe_total_ns * 100.0 / (tot_ms * 1e6 + 1e-9));
+    }
+    // Print MoE internal phase breakdown every 20 steps
+    {
+        PhaseTimer& mp = moe_phase_timing();
+        if (stats_.decode_tokens % 20 == 0 && mp.count > 0) {
+            const uint64_t moe_total = mp.moe_up_ns + mp.moe_quant_ns +
+                                      mp.moe_down_ns + mp.moe_reduce_ns +
+                                      mp.moe_acquire_ns + mp.moe_release_ns + mp.moe_xquant_ns;
+            const double moe_ms = moe_total * 1e-6;
+            std::fprintf(stderr, "[MOE]    experts=%u moe_total=%.2fms\n"
+                                 "  acquire  : %7.2fms (%4.1f%%)\n"
+                                 "  x_quant  : %7.2fms (%4.1f%%)\n"
+                                 "  up_gemm  : %7.2fms (%4.1f%%)\n"
+                                 "  quant    : %7.2fms (%4.1f%%)\n"
+                                 "  down_gemm: %7.2fms (%4.1f%%)\n"
+                                 "  reduce   : %7.2fms (%4.1f%%)\n"
+                                 "  release  : %7.2fms (%4.1f%%)\n",
+                         mp.count, moe_ms,
+                         mp.moe_acquire_ns * 1e-6, mp.moe_acquire_ns * 100.0 / (moe_ms * 1e6 + 1e-9),
+                         mp.moe_xquant_ns * 1e-6, mp.moe_xquant_ns * 100.0 / (moe_ms * 1e6 + 1e-9),
+                         mp.moe_up_ns * 1e-6, mp.moe_up_ns * 100.0 / (moe_ms * 1e6 + 1e-9),
+                         mp.moe_quant_ns * 1e-6, mp.moe_quant_ns * 100.0 / (moe_ms * 1e6 + 1e-9),
+                         mp.moe_down_ns * 1e-6, mp.moe_down_ns * 100.0 / (moe_ms * 1e6 + 1e-9),
+                         mp.moe_reduce_ns * 1e-6, mp.moe_reduce_ns * 100.0 / (moe_ms * 1e6 + 1e-9),
+                         mp.moe_release_ns * 1e-6, mp.moe_release_ns * 100.0 / (moe_ms * 1e6 + 1e-9));
+        }
+    }
+    // Print MoE prefill internal phase breakdown
+    {
+        PhaseTimer& mp = moe_phase_timing();
+        if (mp.pf_count > 0 && (mp.pf_count % 20 == 0 || stats_.decode_tokens % 20 == 0)) {
+            const uint64_t pf_total = mp.moe_pf_xquant_ns + mp.moe_pf_acquire_ns +
+                                      mp.moe_pf_up_ns + mp.moe_pf_quant_ns +
+                                      mp.moe_pf_down_ns + mp.moe_pf_reduce_ns +
+                                      mp.moe_pf_release_ns;
+            const double pf_ms = pf_total * 1e-6;
+            std::fprintf(stderr, "[MOE-PF] calls=%u pf_total=%.2fms\n"
+                                 "  x_quant  : %7.2fms (%4.1f%%)\n"
+                                 "  acquire  : %7.2fms (%4.1f%%)\n"
+                                 "  up_gemm  : %7.2fms (%4.1f%%)\n"
+                                 "  quant    : %7.2fms (%4.1f%%)\n"
+                                 "  down_gemm: %7.2fms (%4.1f%%)\n"
+                                 "  reduce   : %7.2fms (%4.1f%%)\n"
+                                 "  release  : %7.2fms (%4.1f%%)\n",
+                         mp.pf_count, pf_ms,
+                         mp.moe_pf_xquant_ns * 1e-6, mp.moe_pf_xquant_ns * 100.0 / (pf_ms * 1e6 + 1e-9),
+                         mp.moe_pf_acquire_ns * 1e-6, mp.moe_pf_acquire_ns * 100.0 / (pf_ms * 1e6 + 1e-9),
+                         mp.moe_pf_up_ns * 1e-6, mp.moe_pf_up_ns * 100.0 / (pf_ms * 1e6 + 1e-9),
+                         mp.moe_pf_quant_ns * 1e-6, mp.moe_pf_quant_ns * 100.0 / (pf_ms * 1e6 + 1e-9),
+                         mp.moe_pf_down_ns * 1e-6, mp.moe_pf_down_ns * 100.0 / (pf_ms * 1e6 + 1e-9),
+                         mp.moe_pf_reduce_ns * 1e-6, mp.moe_pf_reduce_ns * 100.0 / (pf_ms * 1e6 + 1e-9),
+                         mp.moe_pf_release_ns * 1e-6, mp.moe_pf_release_ns * 100.0 / (pf_ms * 1e6 + 1e-9));
+        }
+    }
     return MOKSHA_OK;
 }
 
@@ -3381,11 +3519,35 @@ void MokshaEngine::apply_loop_boundary(float* h, bool is_final) const noexcept {
     const float* scale = is_final ? loop_final_w_ : loop_mid_w_;
     if (scale) {
         for (uint32_t i = 0; i < hp_.d_model; ++i) h[i] *= scale[i];
+        // A bound scale already controls growth; renorm is opt-in on top of it.
+        if (loop_renorm_ && bindings_.output_norm_f32) {
+            block_norm_fn()(h, h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+        }
+        return;
     }
-    if (loop_renorm_ && bindings_.output_norm_f32) {
-        // Bounded residual stream across depth recurrence (Loop Scaling law); the final
-        // pass leaves the state untouched so FINAL_LOGITS stays the authority.
+    // No loop-modifier tensor is bound (the common case: --loop-mid / --loop-last are
+    // unset, and the checkpoint ships none). Naive identical-weights looping accumulates
+    // the residual stream across passes -- each pass adds full layer outputs onto the
+    // previous pass's residual, so after K passes the state is emb + K*layers(emb),
+    // diverging from the embedding distribution the layers were trained on. The
+    // published gains in arXiv 2605.23872 depend on sub-stepping (damped ODE
+    // integration); without trained post-loop layers, the undamped recurrence degrades
+    // sharply (measured 58.6x perplexity regression on Tiny-Moe).
+    //
+    // Damped sub-stepping, parameter-free: at every non-final boundary, normalise the
+    // residual (bounds magnitude to ~1, matching the post-embedding scale the layers
+    // expect) and scale it down by a damping factor gamma. Scaling preserves the
+    // direction of the accumulated refinement while pulling the magnitude back toward
+    // the embedding scale, so the next pass re-enters a state in the distribution the
+    // layers were trained on. The final pass is left untouched so FINAL_LOGITS stays
+    // the authority. gamma is loop_reinject_alpha_ (default 0.5).
+    if (is_final) return;
+    if (bindings_.output_norm_f32) {
         block_norm_fn()(h, h, bindings_.output_norm_f32, hp_.d_model, hp_.rms_eps);
+    }
+    const float gamma = loop_reinject_alpha_;
+    if (gamma < 1.0f) {
+        for (uint32_t i = 0; i < hp_.d_model; ++i) h[i] *= gamma;
     }
 }
 

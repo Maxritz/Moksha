@@ -1,7 +1,19 @@
 #include "src/moe/moe_exec.h"
+#include "src/pal/pal.h"
 #include <cstring>
 
 namespace moksha {
+
+// ---- Phase timing accumulator (debug instrumentation) ----
+static PhaseTimer g_phase = {};
+
+// Expose the phase timing for engine.cpp to print
+PhaseTimer& moe_phase_timing() noexcept { return g_phase; }
+
+#define PHASE_BEGIN(field) \
+    uint64_t _t0_##field = pal::monotonic_ns();
+#define PHASE_END(field) \
+    g_phase.field += pal::monotonic_ns() - _t0_##field;
 
 namespace {
 
@@ -60,6 +72,72 @@ struct DecodeDownCtx {
     uint32_t            q80_stride;
 };
 
+// Parallel intermediate-quantization task: one expert's exp_mid -> q8_K / q8_0.
+// Was a serial loop over active_k; with the GEMVs already parallelised this step
+// became the decode bottleneck (serial quantisation while the pool sat idle).
+struct DecodeQuantCtx {
+    const ModelHParams* hp;
+    const KernelTable*  kernels;
+    float*              exp_mid;      // [active_k * n_ff] (written by hadamard path)
+    block_q8_K*         exp_mid_q8k;  // [active_k * q8k_stride]
+    block_q8_0*         exp_mid_q80;  // [active_k * q80_stride]
+    uint64_t            (*mid_zero_masks)[4];
+    const int32_t*      down_signs;
+    bool                apply_down_had;
+    bool                exp_gate_present;
+    float*              exp_gate;
+    uint32_t            n_ff;
+    uint32_t            q8k_stride;
+    uint32_t            q80_stride;
+    bool                need_m_q8k;
+    bool                need_m_q80;
+};
+
+void decode_quant_task(uint32_t k_idx, uint32_t /*tid*/, void* raw) noexcept {
+    auto* c = static_cast<DecodeQuantCtx*>(raw);
+    const uint32_t n_ff = c->n_ff;
+    float* mid_k = c->exp_mid + static_cast<size_t>(k_idx) * n_ff;
+    if (c->apply_down_had) {
+        if (c->exp_gate_present && c->exp_gate) {
+            // Decode path: hadamard result goes through a scratch gate buffer.
+            prism_fwht_forward(mid_k, c->exp_gate, n_ff, c->hp->hadamard.block_size, c->down_signs);
+            std::memcpy(mid_k, c->exp_gate, n_ff * sizeof(float));
+        } else {
+            // Batch path: in-place hadamard on mid_k itself.
+            prism_fwht_forward(mid_k, mid_k, n_ff, c->hp->hadamard.block_size, c->down_signs);
+        }
+    }
+    if ((n_ff % QK_K == 0) && (c->need_m_q8k || !c->need_m_q80)) {
+        if (n_ff <= 16384) {
+            c->kernels->quantize_q8_K(mid_k, c->exp_mid_q8k + static_cast<size_t>(k_idx) * c->q8k_stride,
+                                      n_ff, &c->mid_zero_masks[k_idx][0], nullptr);
+        } else {
+            for (uint32_t cc = 0; cc * 16384 < n_ff; ++cc) {
+                const uint32_t off = cc * 16384;
+                const uint32_t ck  = (off + 16384 <= n_ff) ? 16384 : (n_ff - off);
+                c->kernels->quantize_q8_K(mid_k + off,
+                                          c->exp_mid_q8k + static_cast<size_t>(k_idx) * c->q8k_stride + cc * 64,
+                                          ck, (cc < 4) ? &c->mid_zero_masks[k_idx][cc] : nullptr, nullptr);
+            }
+        }
+    }
+    if ((n_ff % QK8_0 == 0) && c->need_m_q80) {
+        const bool write_zm = (!c->need_m_q8k || (n_ff % QK_K != 0));
+        if (n_ff <= 16384 || !write_zm) {
+            c->kernels->quantize_q8_0(mid_k, c->exp_mid_q80 + static_cast<size_t>(k_idx) * c->q80_stride,
+                                      n_ff, write_zm ? &c->mid_zero_masks[k_idx][0] : nullptr);
+        } else {
+            for (uint32_t cc = 0; cc * 16384 < n_ff; ++cc) {
+                const uint32_t off = cc * 16384;
+                const uint32_t ck  = (off + 16384 <= n_ff) ? 16384 : (n_ff - off);
+                c->kernels->quantize_q8_0(mid_k + off,
+                                          c->exp_mid_q80 + static_cast<size_t>(k_idx) * c->q80_stride + cc * 512,
+                                          ck, (cc < 4) ? &c->mid_zero_masks[k_idx][cc] : nullptr);
+            }
+        }
+    }
+}
+
 void decode_down_task(uint32_t flat_tile, uint32_t /*tid*/, void* raw) noexcept {
     auto* c = static_cast<DecodeDownCtx*>(raw);
     const uint32_t k_idx = flat_tile / c->tiles_per_exp;
@@ -112,9 +190,11 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
     // actually charged, or the substituted slot leaks a lease forever and becomes
     // permanently un-evictable.
     uint32_t eff_ids[LogicalCache::kMaxTopK];
+    PHASE_BEGIN(moe_acquire_ns);
     pstore.acquire_layer_experts(layer, eids, active_k, /*policy_votes=*/true, ptrs,
                                  io_hits, io_misses, io_cold_bytes, io_stall_ms, ewts,
                                  eff_ids);
+    PHASE_END(moe_acquire_ns);
 
     bool need_x_q8k = false, need_x_q80 = false;
     bool need_m_q8k = false, need_m_q80 = false;
@@ -126,71 +206,53 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
     }
 
     uint64_t x_zero_mask = 0;
+    PHASE_BEGIN(moe_xquant_ns);
     if ((d_mod % QK_K == 0) && (need_x_q8k || !need_x_q80)) {
         kernels.quantize_q8_K(x_norm, ws.x_q8k, d_mod, &x_zero_mask, nullptr);
     }
     if ((d_mod % QK8_0 == 0) && need_x_q80) {
         kernels.quantize_q8_0(x_norm, ws.x_q80, d_mod, (!need_x_q8k) ? &x_zero_mask : nullptr);
     }
+    PHASE_END(moe_xquant_ns);
 
     // 1. Flat 2D parallel dispatch across (active_k * up_tiles) with L1D Gate+Up+Act fusion!
     const uint32_t up_tiles = (n_ff + kRowTile - 1) / kRowTile;
     DecodeFusedUpCtx up_ctx{&hp, &kernels, ptrs, x_norm, ws.x_q8k, ws.x_q80,
                             x_zero_mask, ws.exp_mid, up_tiles};
+    PHASE_BEGIN(moe_up_ns);
     pool.parallel_for_tiles(active_k * up_tiles, decode_fused_up_task, &up_ctx);
+    PHASE_END(moe_up_ns);
 
-    // 2. Quantize intermediate activations + extract Track-A exact_zero_mask per expert
+    // 2. Quantize intermediate activations + extract Track-A exact_zero_mask per expert.
+    // Parallelised across experts: this was a serial loop while the GEMV pool sat idle
+    // between the up-dispatch and the down-dispatch, making it the decode bottleneck.
     const uint32_t q8k_stride = (n_ff + QK_K - 1) / QK_K;
     const uint32_t q80_stride = (n_ff + QK8_0 - 1) / QK8_0;
     const bool apply_down_had = down_hadamard && hp.hadamard.enabled;
     const int32_t* down_signs = apply_down_had ? hp.hadamard.find_signs(n_ff) : nullptr;
     uint64_t mid_zmasks[LogicalCache::kMaxTopK][4] = {};
-    for (uint32_t k = 0; k < active_k; ++k) {
-        float* mid_k = ws.exp_mid + static_cast<size_t>(k) * n_ff;
-        if (apply_down_had && ws.exp_gate) {
-            prism_fwht_forward(mid_k, ws.exp_gate, n_ff, hp.hadamard.block_size, down_signs);
-            std::memcpy(mid_k, ws.exp_gate, n_ff * sizeof(float));
-        }
-        if ((n_ff % QK_K == 0) && (need_m_q8k || !need_m_q80)) {
-            if (n_ff <= 16384) {
-                kernels.quantize_q8_K(mid_k, ws.exp_mid_q8k + static_cast<size_t>(k) * q8k_stride,
-                                      n_ff, &mid_zmasks[k][0], nullptr);
-            } else {
-                for (uint32_t c = 0; c * 16384 < n_ff; ++c) {
-                    const uint32_t off = c * 16384;
-                    const uint32_t ck  = (off + 16384 <= n_ff) ? 16384 : (n_ff - off);
-                    kernels.quantize_q8_K(mid_k + off,
-                                          ws.exp_mid_q8k + static_cast<size_t>(k) * q8k_stride + c * 64,
-                                          ck, (c < 4) ? &mid_zmasks[k][c] : nullptr, nullptr);
-                }
-            }
-        }
-        if ((n_ff % QK8_0 == 0) && need_m_q80) {
-            const bool write_zm = (!need_m_q8k || (n_ff % QK_K != 0));
-            if (n_ff <= 16384 || !write_zm) {
-                kernels.quantize_q8_0(mid_k, ws.exp_mid_q80 + static_cast<size_t>(k) * q80_stride,
-                                      n_ff, write_zm ? &mid_zmasks[k][0] : nullptr);
-            } else {
-                for (uint32_t c = 0; c * 16384 < n_ff; ++c) {
-                    const uint32_t off = c * 16384;
-                    const uint32_t ck  = (off + 16384 <= n_ff) ? 16384 : (n_ff - off);
-                    kernels.quantize_q8_0(mid_k + off,
-                                          ws.exp_mid_q80 + static_cast<size_t>(k) * q80_stride + c * 512,
-                                          ck, (c < 4) ? &mid_zmasks[k][c] : nullptr);
-                }
-            }
-        }
-    }
+    DecodeQuantCtx qctx{&hp, &kernels, ws.exp_mid, ws.exp_mid_q8k, ws.exp_mid_q80,
+                        mid_zmasks, down_signs, apply_down_had,
+                        ws.exp_gate != nullptr, ws.exp_gate,
+                        n_ff, q8k_stride, q80_stride, need_m_q8k, need_m_q80};
+    PHASE_BEGIN(moe_quant_ns);
+    pool.parallel_for_tiles(active_k, decode_quant_task, &qctx);
+    PHASE_END(moe_quant_ns);
 
     // 3. Flat 2D parallel dispatch across (active_k * down_tiles)
     const uint32_t down_tiles = (d_mod + kRowTile - 1) / kRowTile;
     DecodeDownCtx down_ctx{&hp, &kernels, ptrs, ws.exp_mid, ws.exp_mid_q8k, ws.exp_mid_q80,
                            mid_zmasks, ws.exp_down, down_tiles, q8k_stride, q80_stride};
+    PHASE_BEGIN(moe_down_ns);
     pool.parallel_for_tiles(active_k * down_tiles, decode_down_task, &down_ctx);
+    PHASE_END(moe_down_ns);
 
+    PHASE_BEGIN(moe_release_ns);
     pstore.release_layer_leases(layer, eff_ids, active_k);
+    PHASE_END(moe_release_ns);
 
     // 4. Canonical ascending expert_id FP32 reduction (INV-7 -> 0-byte diff in Gate B!)
+    PHASE_BEGIN(moe_reduce_ns);
     for (uint32_t k = 0; k < active_k; ++k) {
         const float w      = ewts[k];
         const float* d_out = ws.exp_down + static_cast<size_t>(k) * d_mod;
@@ -198,6 +260,8 @@ void execute_moe_decode_token(uint32_t layer, const ModelHParams& hp, const Kern
             y_accum[j] += w * d_out[j];
         }
     }
+    PHASE_END(moe_reduce_ns);
+    ++g_phase.count;
 }
 
 void execute_moe_decode_batch(uint32_t layer, uint32_t width,
@@ -313,21 +377,12 @@ void execute_moe_decode_batch(uint32_t layer, uint32_t width,
         pool.parallel_for_tiles(active_k * up_tiles, decode_fused_up_task, &up_ctx);
 
         uint64_t mid_zmasks[LogicalCache::kMaxTopK][4] = {};
-        for (uint32_t k = 0; k < active_k; ++k) {
-            float* mid_k = mid + static_cast<size_t>(k) * n_ff;
-            if (apply_down_had) {
-                prism_fwht_forward(mid_k, mid_k, n_ff, hp.hadamard.block_size, down_signs);
-            }
-            if ((n_ff % QK_K == 0) && (need_m_q8k || !need_m_q80)) {
-                kernels.quantize_q8_K(mid_k, mq8k + static_cast<size_t>(k) * q8k_stride,
-                                      n_ff, &mid_zmasks[k][0], nullptr);
-            }
-            if ((n_ff % QK8_0 == 0) && need_m_q80) {
-                const bool write_zm = (!need_m_q8k || (n_ff % QK_K != 0));
-                kernels.quantize_q8_0(mid_k, mq80 + static_cast<size_t>(k) * q80_stride,
-                                      n_ff, write_zm ? &mid_zmasks[k][0] : nullptr);
-            }
-        }
+        // Parallelised across experts (same fix as the single-token decode path).
+        DecodeQuantCtx qctx{&hp, &kernels, mid, mq8k, mq80,
+                            mid_zmasks, down_signs, apply_down_had,
+                            /*exp_gate_present=*/false, nullptr,
+                            n_ff, q8k_stride, q80_stride, need_m_q8k, need_m_q80};
+        pool.parallel_for_tiles(active_k, decode_quant_task, &qctx);
 
         DecodeDownCtx down_ctx{&hp, &kernels, slot_ptrs, mid, mq8k, mq80,
                                mid_zmasks, dwn, down_tiles, q8k_stride, q80_stride};
@@ -374,6 +429,7 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
     const uint32_t x_q80_stride = (d_mod + QK8_0 - 1) / QK8_0;
     uint64_t x_zmasks[64] = {};
 
+    PHASE_BEGIN(moe_pf_xquant_ns);
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const float* xt = x_norm_batch + static_cast<size_t>(t) * d_mod;
         if (d_mod % QK_K == 0) {
@@ -385,6 +441,7 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                   d_mod, (d_mod % QK_K != 0) ? &x_zmasks[t] : nullptr);
         }
     }
+    PHASE_END(moe_pf_xquant_ns);
 
     // Chunk-wide strongest router weight, for the substitution importance gate.
     //
@@ -431,9 +488,11 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
         ExpertPtrs ep;
         uint32_t   eff_e = e;
         const float sub_w = matched_wts[0];   // this expert's weight for its first matched token
+        PHASE_BEGIN(moe_pf_acquire_ns);
         pstore.acquire_layer_experts(layer, &e, 1, policy_votes, &ep,
                                      io_hits, io_misses, io_cold_bytes, io_stall_ms, &sub_w,
                                      &eff_e, &chunk_max_w);
+        PHASE_END(moe_pf_acquire_ns);
 
         const uint32_t mid_q8k_stride = (n_ff + QK_K - 1) / QK_K;
         const uint32_t mid_q80_stride = (n_ff + QK8_0 - 1) / QK8_0;
@@ -492,8 +551,11 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                         nr, d_m, c->x_zmasks[t], c->ep.is_cold_transient && (m + 1 == c->mb));
                 }
             };
+            PHASE_BEGIN(moe_pf_up_ns);
             pool.parallel_for_tiles(up_tiles, up_fn, &uctx);
+            PHASE_END(moe_pf_up_ns);
 
+            PHASE_BEGIN(moe_pf_quant_ns);
             const bool apply_down_had = down_hadamard && hp.hadamard.enabled;
             const int32_t* down_signs = apply_down_had ? hp.hadamard.find_signs(n_ff) : nullptr;
             uint64_t mid_z[16] = {};
@@ -512,6 +574,7 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                           n_ff, (!need_m_q8k || (n_ff % QK_K != 0)) ? &mid_z[m] : nullptr);
                 }
             }
+            PHASE_END(moe_pf_quant_ns);
 
             struct BatchExpDownCtx {
                 const ModelHParams* hp;
@@ -554,8 +617,11 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                     }
                 }
             };
+            PHASE_BEGIN(moe_pf_down_ns);
             pool.parallel_for_tiles(down_tiles, down_fn, &dctx);
+            PHASE_END(moe_pf_down_ns);
 
+            PHASE_BEGIN(moe_pf_reduce_ns);
             for (uint32_t m = 0; m < mb; ++m) {
                 const uint32_t t = matched_toks[m_base + m];
                 const float    w = matched_wts[m_base + m];
@@ -565,10 +631,14 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                     y[j] += w * d[j];
                 }
             }
+            PHASE_END(moe_pf_reduce_ns);
         }
 
+        PHASE_BEGIN(moe_pf_release_ns);
         pstore.release_layer_leases(layer, &eff_e, 1);
+        PHASE_END(moe_pf_release_ns);
     }
+    g_phase.pf_count++;
 }
 
 } // namespace moksha
