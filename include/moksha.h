@@ -88,6 +88,9 @@ typedef struct moksha_config {
     float              bitplane_tail_threshold;// >0: stream Plane-0 MSB only when routing weight < threshold
     uint32_t           kv_sparse_top_m;        // >0: KVFetch sub-linear long-context recall budget (0 = full,
                                                // clamped to MOKSHA_KV_MAX_RECALL = 1024 positions per head)
+    bool               mlock_arena;            // Lock the StaticArena + weight mappings in physical memory (mlock)
+                                               // to prevent page faults and keep hot weights in L3 cache.
+                                               // Best for resident-regime models with ample RAM.
     // ------------------------------------------------------------------------
     // Looped-Transformer execution (depth recurrence over shared physical layers)
     //   loop_count > 1 re-executes the block stack `loop_count` times over the SAME

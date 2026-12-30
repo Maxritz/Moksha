@@ -19,6 +19,9 @@ namespace moksha::pal {
 
 void*    vm_alloc(size_t size_bytes);
 void     vm_free(void* ptr, size_t size_bytes);
+// Lock [ptr, ptr + size_bytes) in physical memory (mlock) so it cannot be paged out.
+// Returns true on success. On Linux uses ::mlock; stubbed to false on unsupported platforms.
+bool     vm_lock(void* ptr, size_t size_bytes);
 // Discards physical pages backing [ptr, ptr + size_bytes) while retaining virtual address space
 // (Linux/Android MADV_DONTNEED, Windows MEM_RESET). Returns bytes reclaimed.
 size_t   vm_discard(void* ptr, size_t size_bytes);

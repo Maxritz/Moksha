@@ -29,6 +29,11 @@ void vm_free(void* ptr, size_t /*size_bytes*/) {
     if (ptr) VirtualFree(ptr, 0, MEM_RELEASE);
 }
 
+bool vm_lock(void* ptr, size_t size_bytes) {
+    if (!ptr || size_bytes == 0) return false;
+    return VirtualLock(ptr, size_bytes) != 0;
+}
+
 size_t vm_discard(void* ptr, size_t size_bytes) {
     if (!ptr || size_bytes < kSectorSize) return 0;
     const uintptr_t addr  = reinterpret_cast<uintptr_t>(ptr);

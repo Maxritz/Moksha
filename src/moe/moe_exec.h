@@ -8,6 +8,30 @@
 
 namespace moksha {
 
+// Phase timing accumulator for debug instrumentation
+struct PhaseTimer {
+    uint64_t moe_up_ns    = 0;
+    uint64_t moe_quant_ns = 0;
+    uint64_t moe_down_ns  = 0;
+    uint64_t moe_reduce_ns = 0;
+    uint64_t moe_acquire_ns = 0;
+    uint64_t moe_release_ns = 0;
+    uint64_t moe_xquant_ns = 0;
+    // Prefill-path phases
+    uint64_t moe_pf_xquant_ns = 0;
+    uint64_t moe_pf_acquire_ns = 0;
+    uint64_t moe_pf_up_ns = 0;
+    uint64_t moe_pf_quant_ns = 0;
+    uint64_t moe_pf_down_ns = 0;
+    uint64_t moe_pf_reduce_ns = 0;
+    uint64_t moe_pf_release_ns = 0;
+    uint32_t count        = 0;
+    uint32_t pf_count     = 0;
+};
+
+// Accessor for engine.cpp to print MoE internal phase breakdown
+PhaseTimer& moe_phase_timing() noexcept;
+
 // Batch width ceiling for MoE execution. Kept here so the MoE module owns its own
 // scratch geometry; MokshaEngine::kMaxBatchSeqs must not exceed it.
 static constexpr uint32_t kMoeMaxBatchSeqs = 4;

@@ -324,6 +324,8 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[moksha] Unknown --regime: %s\n", r);
                 return 1;
             }
+        } else if (!std::strcmp(a, "--mlock")) {
+            cfg.mlock_arena = true;
         } else if (!std::strcmp(a, "--slot-frac") && i + 1 < argc) {
             cfg.expert_slot_fraction = std::strtof(argv[++i], nullptr);
         } else if (!std::strcmp(a, "--routing-beta") && i + 1 < argc) {

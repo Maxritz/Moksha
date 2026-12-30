@@ -81,6 +81,8 @@ static const Knob kKnobs[] = {
       nullptr),
     K("kv_sparse_top_m",   CONFIG, CORE,   "--kv-top-m",      true, true, true,
       nullptr),
+    K("mlock_arena",       CONFIG, PERF,   "--mlock",         true, true, true,
+      "locks the StaticArena in physical memory; needs a high RLIMIT_MEMLOCK"),
     K("loop_count",        CONFIG, EXPERIMENT, "--loop",      true, true, true,
       nullptr),
     K("loop_mid_layers",   CONFIG, EXPERIMENT, "--loop-layers", true, true, true,
