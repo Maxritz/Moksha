@@ -736,7 +736,13 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
             }
 
             const float m_new = (score > m_prev) ? score : m_prev;
-            const float alpha = std::exp(m_prev - m_new);
+            // alpha = exp(m_prev - m_new) is 1.0f exactly when the score did
+            // not raise the running max (m_prev == m_new; exp(0) = 1.0 in
+            // IEEE) - the common case in a chunk where scores rarely improve.
+            // Skipping the libm call there is bit-identical and saves one of
+            // the two exp() calls per attend (~53 ns/attend measured in the
+            // s1-mini attn_batch phase, 30% of prefill).
+            const float alpha = (m_new == m_prev) ? 1.0f : std::exp(m_prev - m_new);
             const float p_t   = std::exp(score - m_new);
 
             if (not_first) {
@@ -921,7 +927,13 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
             }
 
             const float m_new = (score > m_prev) ? score : m_prev;
-            const float alpha = std::exp(m_prev - m_new);
+            // alpha = exp(m_prev - m_new) is 1.0f exactly when the score did
+            // not raise the running max (m_prev == m_new; exp(0) = 1.0 in
+            // IEEE) - the common case in a chunk where scores rarely improve.
+            // Skipping the libm call there is bit-identical and saves one of
+            // the two exp() calls per attend (~53 ns/attend measured in the
+            // s1-mini attn_batch phase, 30% of prefill).
+            const float alpha = (m_new == m_prev) ? 1.0f : std::exp(m_prev - m_new);
             const float p_t   = std::exp(score - m_new);
 
             if (not_first) {

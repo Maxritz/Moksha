@@ -36,6 +36,8 @@ struct EnginePhaseTimer {
     // batched -- these counters are how that claim is measured, not assumed.
     uint64_t pf_qkv_ns   = 0;   // batched QKV GEMM
     uint64_t pf_attn_ns  = 0;   // per-token rope+KV store+attention_decode loop
+    uint64_t pf_attn_kv_ns = 0; //   sub: store_kv loop over the chunk
+    uint64_t pf_attn_sd_ns = 0; //   sub: attention_decode_batch dispatch
     uint64_t pf_wo_ns    = 0;   // batched WO GEMM
     uint64_t pf_ffn_ns   = 0;   // batched dense FFN GEMMs (gate_up + down)
     uint64_t pf_ffn_gu_ns = 0;  //   sub: gate/up GEMM portion
@@ -43,6 +45,7 @@ struct EnginePhaseTimer {
     uint64_t pf_ffn_midq_ns = 0; // sub: mid quantize_q8_K + hadamard before down
     uint64_t pf_moe_ns   = 0;   // MoE layer-major prefill block
     uint64_t pf_prep_ns  = 0;   // norms + quantize + hadamard prep loops
+    uint64_t pf_logits_ns = 0;  // last-chunk logits GEMV + final norm (outside chunks)
     uint32_t pf_chunks   = 0;
     uint32_t pf_rows     = 0;
 };
@@ -3182,6 +3185,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             }
 
             PHASE_BEGIN(pf_attn_ns);
+            { PHASE_BEGIN(pf_attn_kv_ns);
             // Batched prefill attention (SHERLOCK-PF: attn/loop was 21-23%
             // of prefill wall as B pool dispatches per layer): every token's
             // Q/K/V is prepped above (bias/norm/RoPE per token, single
@@ -3195,7 +3199,10 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                              pf_k_ + static_cast<size_t>(b) * k_dim,
                              pf_v_ + static_cast<size_t>(b) * v_dim);
             }
+            PHASE_END(pf_attn_kv_ns); }
+            { PHASE_BEGIN(pf_attn_sd_ns);
             kv_.attention_decode_batch(l, base_pos, B, kernels_, pool_, pf_q_, pf_attn_out_);
+            PHASE_END(pf_attn_sd_ns); }
             PHASE_END(pf_attn_ns);
 
             for (uint32_t b = 0; b < B; ++b) {
@@ -3492,7 +3499,9 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                     h_norm_, hp_.d_model, bindings_.output_lm_head.hadamard_fwd, false,
                     ggml_uses_q8_K(bindings_.output_lm_head.type),
                     ggml_uses_q8_0(bindings_.output_lm_head.type));
+                { PHASE_BEGIN(pf_logits_ns);
                 parallel_gemv(bindings_.output_lm_head, x_lm, act_q8k_, act_q80_, dst_l);
+                PHASE_END(pf_logits_ns); }
                 if (out_logits && dst_l != logits_buf_) {
                     std::memcpy(logits_buf_, dst_l, hp_.n_vocab * sizeof(float));
                 }
@@ -3513,23 +3522,28 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                        moe = g_ephase.pf_moe_ns, prep = g_ephase.pf_prep_ns;
         const uint64_t fgu = g_ephase.pf_ffn_gu_ns, fdn = g_ephase.pf_ffn_dn_ns,
                        fmq = g_ephase.pf_ffn_midq_ns;
-        const double tot_ms = (qkv + attn + wo + ffn + moe + prep) * 1e-6;
+        const uint64_t akv = g_ephase.pf_attn_kv_ns, asd = g_ephase.pf_attn_sd_ns;
+        const uint64_t plm = g_ephase.pf_logits_ns;
+        const double tot_ms = (qkv + attn + wo + ffn + moe + prep + plm) * 1e-6;
         const double wall_ms = (pal::monotonic_ns() - pf_ns_begin) * 1e-6;
         std::fprintf(stderr, "\n[SHERLOCK-PF] prefill rows=%u chunks=%u wall=%.1fms phases-sum=%.1fms\n"
                              "  qkv_gemm  : %8.1fms (%5.1f%%)\n"
-                             "  attn/loop : %8.1fms (%5.1f%%)  <-- batched dispatch (see d3dd4e5)\n"
+                             "  attn/loop : %8.1fms (%5.1f%%)  { kv_store %7.1f | attn_batch %7.1f } <-- batched dispatch (see d3dd4e5)\n"
                              "  wo_gemm   : %8.1fms (%5.1f%%)\n"
                              "  ffn_gemm  : %8.1fms (%5.1f%%)  { gate_up %8.1f | mid_q %8.1f | down %8.1f }\n"
                              "  moe_block : %8.1fms (%5.1f%%)\n"
-                             "  prep(norm): %8.1fms (%5.1f%%)\n",
+                             "  prep(norm): %8.1fms (%5.1f%%)\n"
+                             "  logits_gemv: %7.1fms (last chunk, outside chunks)\n",
                      g_ephase.pf_rows, g_ephase.pf_chunks, wall_ms, tot_ms,
                      qkv * 1e-6,  qkv  * 100.0 / (tot_ms * 1e6 + 1e-9),
                      attn * 1e-6, attn * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     akv * 1e-6, asd * 1e-6,
                      wo * 1e-6,   wo   * 100.0 / (tot_ms * 1e6 + 1e-9),
                      ffn * 1e-6,  ffn  * 100.0 / (tot_ms * 1e6 + 1e-9),
                      fgu * 1e-6,  fmq * 1e-6, fdn * 1e-6,
                      moe * 1e-6,  moe  * 100.0 / (tot_ms * 1e6 + 1e-9),
-                     prep * 1e-6, prep * 100.0 / (tot_ms * 1e6 + 1e-9));
+                     prep * 1e-6, prep * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     plm * 1e-6);
     }
     if (physical_store_.consume_io_error() || dense_store_.consume_io_error()) {
         std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during prefill");
