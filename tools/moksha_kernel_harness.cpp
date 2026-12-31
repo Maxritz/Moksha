@@ -731,7 +731,7 @@ int main(int argc, char** argv) {
         for (const auto& g : gcases) {
             const size_t rb = moksha::ggml_row_bytes(g.type, k);
             if (rb == 0) continue;
-            for (uint32_t B : {1u, 8u, 32u}) {
+            for (uint32_t B : {1u, 8u, 16u, 32u}) {
                 std::vector<uint8_t> w((size_t)rb * n_rows);
                 {
                     std::vector<float> src(k);

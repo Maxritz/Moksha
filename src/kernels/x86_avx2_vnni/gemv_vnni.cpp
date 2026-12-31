@@ -1645,6 +1645,24 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     }
 
     if (w_type == GgmlType::Q8_0 && x_q80_batch != nullptr) {
+        // B-blocking (MEASURED, kernel probe 8192x2048 12T): the 4x4
+        // microkernel peaks at B=8 (356 GFLOP/s) and regresses ~20% at
+        // B>=16 (281/284). Blocking the batch into 8-token sub-batches
+        // keeps the y-scatter working set and the t-group loop in the
+        // measured sweet spot; weight traffic is unchanged (W is re-read
+        // once per sub-batch, but sub-batches of 8 still amortize it 8x).
+        if (batch_m > 8) {
+            for (size_t s = 0; s < batch_m; s += 8) {
+                const size_t sub = (batch_m - s < 8) ? (batch_m - s) : 8;
+                avx2_gemm_batch_rows(kt, w_type, w_rows,
+                                     x_f32_batch ? x_f32_batch + s * x_f32_stride : nullptr,
+                                     x_f32_stride,
+                                     x_q8k_batch, x_q80_batch ? x_q80_batch + s * q80_stride : nullptr,
+                                     y_batch + s * y_stride, y_stride, sub,
+                                     n_rows, k, zero_masks ? zero_masks + s : nullptr);
+            }
+            return;
+        }
         const size_t nb       = k / 32;
         const __m256i ones16  = _mm256_set1_epi16(1);
         // 4-row x 4-token microkernel (REWRITE of the 2-row version, which
