@@ -676,22 +676,35 @@ int main(int argc, char** argv) {
         const uint32_t groups = (C.M * C.N + 63u) / 64u;
         const uint32_t pc[3] = {C.M, C.N, C.K};
 
-        // One GPU round: [ts0] dispatch [ts1]; barrier; host reads Y.
+        // One GPU round: [reset] [ts0] dispatch [barrier] [ts1]; host reads Y.
         auto run_gpu = [&](uint32_t qidx) -> bool {
             VkCommandBufferBeginInfo bi{VKST_COMMAND_BUFFER_BEGIN, nullptr, 0x1u, nullptr};
             if (vk.BeginCommandBuffer(cb, &bi) != 0) return false;
             vk.CmdResetQueryPool(cb, qp, qidx, 2u);
-            // Timestamps: BEFORE and AFTER the dispatch (COMPUTE stage both;
-            // stage value verified against the header -- BOTTOM_OF_PIPE is
-            // 0x2000, HOST 0x4000; an earlier draft had TRANSFER in its
-            // place). The "t1=0" mystery was NOT stage or position: it was a
-            // GetQueryPoolResults stride bug (see read_ts below).
-            vk.CmdWriteTimestamp(cb, VKSTAGE_COMPUTE, qp, qidx);
+            // Execution dependency after the reset: query ops are not plain
+            // memory and program order alone guarantees nothing between CB
+            // commands. Without this, ts0/ts1 could be written before the
+            // reset completes (slot zeroing races the writes).
+            VkMemoryBarrier mb_r{VKST_MEMORY_BARRIER, nullptr, 0u, 0u};
+            vk.CmdPipelineBarrier(cb, 0x10000u /*ALL_COMMANDS*/, 0x10000u, 0,
+                                  1, &mb_r, 0, nullptr, 0, nullptr);
+            vk.CmdWriteTimestamp(cb, VKSTAGE_TOP_OF_PIPE, qp, qidx);
             vk.CmdBindPipeline(cb, 1, pipe);
             vk.CmdBindDescriptorSets(cb, 1, pl, 0, 1, &dset, 0, nullptr);
             vk.CmdPushConstants(cb, pl, 0x20u, 0, 12, pc);
             vk.CmdDispatch(cb, groups, 1, 1);
-            vk.CmdWriteTimestamp(cb, VKSTAGE_COMPUTE, qp, qidx + 1u);
+            // EXECUTION DEPENDENCY dispatch -> ts1 (the 0.031 ms lie): without
+            // a barrier the BOTTOM_OF_PIPE timestamp write has no dependency
+            // on the dispatch and the driver may execute it in parallel,
+            // so the delta degenerates to queue latency (observed: prefill
+            // bench "0.031 ms" while the same kernel's verify measured
+            // 16.579 ms). BOTTOM_OF_PIPE as dst = all prior work completes
+            // first; ts1 written after that point is the true kernel time.
+            VkMemoryBarrier mb_e{VKST_MEMORY_BARRIER, nullptr, VKACC_SHADER_WRITE, VKACC_SHADER_READ};
+            vk.CmdPipelineBarrier(cb, VKSTAGE_COMPUTE, VKSTAGE_BOTTOM_OF_PIPE, 0,
+                                  1, &mb_e, 0, nullptr, 0, nullptr);
+            vk.CmdWriteTimestamp(cb, VKSTAGE_BOTTOM_OF_PIPE, qp, qidx + 1u);
+            // Host-readback visibility (Y in mapped VRAM -> HOST).
             VkMemoryBarrier mb{VKST_MEMORY_BARRIER, nullptr, VKACC_SHADER_WRITE, VKACC_HOST_READ};
             vk.CmdPipelineBarrier(cb, VKSTAGE_COMPUTE, VKSTAGE_HOST, 0, 1, &mb, 0, nullptr, 0, nullptr);
             vk.EndCommandBuffer(cb);
@@ -770,8 +783,10 @@ int main(int argc, char** argv) {
             std::vector<float> X_cpu(X, X + (size_t)C.N * C.K);
             std::vector<float> y_o1(size_t(C.N) * C.M);
 
-            // Dispatch-overhead control (S7): empty command buffer round trip.
-            double ovh_ms = 0.0;
+            // Dispatch-overhead control (S7): empty command buffer round trip,
+            // measured on BOTH clocks (device ts + host now_sec) so the
+            // device/host split stays comparable across all three rows.
+            double ovh_ms = 0.0, ovh_host = 0.0;
             {
                 VkCommandBufferBeginInfo bi{VKST_COMMAND_BUFFER_BEGIN, nullptr, 0x1u, nullptr};
                 const uint32_t qe = 2u * uint32_t(C.iters) + 4u;
@@ -781,8 +796,11 @@ int main(int argc, char** argv) {
                 vk.CmdWriteTimestamp(cb, VKSTAGE_BOTTOM_OF_PIPE, qp, qe + 1u);
                 vk.EndCommandBuffer(cb);
                 VkSubmitInfo si{VKST_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
+                const double e0 = now_sec();
                 vk.QueueSubmit(vk.queue, 1, &si, nullptr); vk.QueueWaitIdle(vk.queue);
+                const double e1 = now_sec();
                 ovh_ms = read_ts(qe);
+                ovh_host = e1 - e0;
             }
 
             for (int i = 0; i < 3; ++i) run_gpu(0); // warmup (excluded, rule 6)
@@ -807,14 +825,21 @@ int main(int argc, char** argv) {
             const double cv_dev = gd > 0 ? stats_mad(gpu_dev, gd) / gd * 100.0 : 0.0;
 
             const double gf_dev = gflop / (gd * 1e-3);
-            const double gf_host = gflop / (gh * 1e-3);
+            // UNIT CONTRACT (this block had a 1000x mixup): read_ts returns
+            // MILLISECONDS; now_sec() returns SECONDS. gh/ct are seconds ->
+            // GFLOP/s = gflop/gh directly, ms prints need *1e3, and
+            // GPU/CPU speedup = ct_s / (gd_ms * 1e-3). The earlier print
+            // showed "host 0.001 ms / 18240 GFLOP/s" -- actually 1.0 ms and
+            // 16.8 GFLOP/s (host-dispatch-bound, consistent with the user's
+            // dispatch-overhead diagnosis for decode).
+            const double gf_host = gflop / gh;
             std::printf("[%s] bench: GPU dev %8.3f ms (MAD %.3f CV %.1f%%) %9.2f GFLOP/s (%.2f%% of 13.21 TF, mem %.2f%% of 384 GB/s)\n",
                         C.name, gd, gd_mad, cv_dev, gf_dev, 100.0 * gf_dev / (kPeakTflops * 1000.0),
                         100.0 * (traffic_gb / (gd * 1e-3)) / kMemGBps);
-            std::printf("           host submit+wait %8.3f ms (MAD %.3f) %9.2f GFLOP/s | empty-submit overhead %.3f ms\n",
-                        gh, gh_mad, gf_host, ovh_ms);
-            std::printf("           CPU 1T           %8.3f ms (MAD %.3f) %9.2f GFLOP/s | GPU/CPU %.2fx\n",
-                        ct, ct_mad, gflop / ct, ct / gd);
+            std::printf("           host submit+wait %8.3f ms (MAD %.3f) %9.2f GFLOP/s | empty-submit dev %.3f ms host %.3f ms\n",
+                        gh * 1e3, gh_mad * 1e3, gf_host, ovh_ms, ovh_host * 1e3);
+            std::printf("           CPU 1T           %8.3f ms (MAD %.3f) %9.2f GFLOP/s | GPU/CPU %.1fx\n",
+                        ct * 1e3, ct_mad * 1e3, gflop / ct, ct / (gd * 1e-3));
             emit_probe({"vk_spirv_gemm.h", "baseline", C.name, w_bytes + x_bytes, y_bytes, 1,
                         (uint64_t)(gd * 1e6), 0u, "bench"});
             ++benches;
