@@ -13,7 +13,7 @@ Models seen locally: IQ2_XXS, IQ3_S, IQ4_XS, Q4_K, Q8_0, PTQ1_0 etc.
 - [x] Add quantize paths + roundtrip correctness for implemented IQ types. `src/kernels/iq_quantize.cpp` wired in `quantize_f32_to_ggml_row`; roundtrip `max|gemv-dequantdot|=0` for IQ2_XXS/XS/S/3_XXS/3_S/1_S/1_M (rel_rmse 0.342/0.350/0.334/0.371/0.660/0.868/0.915). PASS.
 - [ ] Add AVX2/NEON fast paths after correctness. (IQ3_S AVX2 attempt regressed 0.77x vs scalar q8k-dot and was reverted; needs proper SIMD design.)
 - [~] Extend `tools/moksha_kernel_harness.cpp` to cover all supported types (including IQ/K/PQ/PTQ/TQ). Covers Q4_0/1/5_0/1/8_0, Q2_K/3_K/4_K/5_K/6_K, Q1_0/2_0, IQ4_NL/IQ4_XS, TQ1_0/2_0, PQ1_0/2_0, PTQ1_0, IQ2_XXS/XS/S/3_XXS/3_S/1_S/1_M. Selfcheck compares opt-vs-scalar.
-- [~] Ensure `gguf_reader/arch_registry` accept/load models using these quants end-to-end. PTQ1_0 supported-arch model planned+decoded end-to-end. Local IQ2_XXS/IQ3_S GGUFs found but are unsupported architectures (not a quant-type failure).
+- [~] Ensure `gguf_reader/arch_registry` accept/load models using these quants end-to-end. PTQ1_0 supported-arch model planned+decoded end-to-end. IQ1_M supported-arch model (`E:\Qwen2-1.5B-Instruct.IQ1_M.gguf`, qwen2) planned+decoded end-to-end (4T, prefill 5.6 tok/s, decode 5.5 tok/s). Local IQ2_XXS/IQ3_S/IQ1_S GGUFs found but unsupported architectures (not quant-type failures).
 
 ## P1 - Performance (sherlock-proven gaps)
 Baseline (5600X, znver3, Llama-3.2-1B Q8_0, RESIDENT, 4T): prefill 34.5/decode 28.3 tok/s; 6T 41.2/28.0 tok/s; DRAM peak 39.8 GB/s (4T). Decode BW-bound.
