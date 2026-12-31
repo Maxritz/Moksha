@@ -1758,15 +1758,9 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     // across ALL batch tokens; per-token fp32 accumulators (acc/summs
     // arrays) live across the superblock loop, so each token's fp32 add
     // sequence is block-ordered and bit-identical to the B=1 GEMV kernel.
-    // HISTORY: v1 accumulated acc0..3 OUTSIDE the token-group loop ->
-    // tokens 0..3 double-summed, tokens 4+ never written (caught by the
-    // harness B=8 batch-vs-gemv probe, max diff 328); v2 fixed correctness
-    // with group-local accumulators but re-decoded weights per 4-token
-    // group (8x decode traffic at B=32). v3 = v2's per-token isolation
-    // with v1-style decode-once.
-    // GEMV sign contract: dmin enters NEGATIVELY.
-    // ------------------------------------------------------------------------
-    if (w_type == GgmlType::Q5_K && x_q8k_batch != nullptr) {
+    // A/B gate: MOKSHA_NO_Q5K_BATCH=1 disables THIS branch - the call then
+    // falls through to the per-token GEMV-tile path (the "before").
+    if (w_type == GgmlType::Q5_K && x_q8k_batch != nullptr && !getenv("MOKSHA_NO_Q5K_BATCH")) {
         const size_t nb       = k / 256;
         const __m256i low_mask = _mm256_set1_epi8(0x0F);
         const __m256i bit16   = _mm256_set1_epi8(16);
