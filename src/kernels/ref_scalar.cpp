@@ -140,7 +140,10 @@ void scalar_dequant_row(GgmlType w_type, const void* MOKSHA_RESTRICT src_row,
                             y[(ib32+1)*32 + l*8 + j + 4] = db2 * (float)grid2[j] * ((signs[l] & kmask_iq2xs[j+4]) ? -1.f : 1.f);
                         }
                     }
-                    qs += 8; signs += 4;
+                    // GGML advances qh by 2 per pair iteration; the old code
+                    // reused qh[0]/qh[1] for every pair (wrong grid bits for
+                    // the upper 3/4 of the block).
+                    qs += 8; signs += 4; qh += 2;
                 }
             }
             return;
