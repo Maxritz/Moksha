@@ -117,16 +117,8 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
 
             for (size_t b = 0; b < nb; ++b) {
                 if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
-                // Block-level software prefetch: issue 8 T0 (L1D) prefetches for the
-                // NEXT block's weight rows, covering 2 chunks (64 bytes) per row.
-                // The AVX2 maddubs+madd path on Zen3 (no VNNI) is DRAM-latency-bound:
-                // each 32-byte weight load costs ~100ns while the compute is ~2 cycles.
-                // With only 2 threads there are just 4 independent load chains per
-                // thread, so DRAM latency is exposed. Prefetching 2 chunks ahead gives
-                // the hardware a larger window to fetch, hiding latency for both the
-                // 2-chunk unroll's chunk A and chunk B loads. 8 prefetches per block
-                // (vs 4 for single-chunk) trades 4 extra instructions for deeper
-                // latency hiding.
+                // Prefetch next block (b+1) qs+0 and qs+32 per row (64B of 144B block).
+                // Distance is 1 block; full-span/larger-distance prefetch is unbenchmarked.
                 if (b + 1 < nb) {
                     _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 1].qs), _MM_HINT_T0);
                     _mm_prefetch(reinterpret_cast<const char*>(wb0[b + 1].qs + 32), _MM_HINT_T0);
