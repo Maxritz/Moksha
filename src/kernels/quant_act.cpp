@@ -1,4 +1,5 @@
 #include "src/kernels/dispatch.h"
+#include "src/kernels/iq_quantize.h"
 #include "src/core/topology.h"
 #include <cmath>
 
@@ -927,6 +928,14 @@ void quantize_f32_to_ggml_row(GgmlType dst_type, const float* src, void* dst, si
                     out[b].qh[h] = static_cast<uint8_t>((q * 256u + 242u) / 243u);
                 }
             }
+            return;
+        }
+        case GgmlType::IQ2_XXS: {
+            quantize_row_iq2_xxs_ref(src, dst, k);
+            return;
+        }
+        case GgmlType::IQ2_XS: {
+            quantize_row_iq2_xs_ref(src, dst, k);
             return;
         }
         default:

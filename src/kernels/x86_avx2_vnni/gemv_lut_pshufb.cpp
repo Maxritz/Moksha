@@ -1,6 +1,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include "src/kernels/dispatch.h"
+#include "src/kernels/ggml_iq_tables.h"
 #include <immintrin.h>
 
 namespace moksha {
