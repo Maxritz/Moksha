@@ -115,8 +115,13 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
     opt.gemv_rows(tc.type, weights.data(), x_ext.data(), q8k_n?xq8k_e.data():nullptr, q80_n?xq80_e.data():nullptr, yo_e.data(), n_rows, k, 0, false);
     double max_ext=0.0; for(uint32_t r=0;r<n_rows;r++){ double d=std::fabs((double)ys_e[r]-(double)yo_e[r]); if(d>max_ext) max_ext=d; }
     const bool pass_ext = (max_ext < 1e-3);
-    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|ext-act|=%g %s\n", tc.name, max_opt_scalar, max_scalar_ref, max_ext, (pass&&pass_ext)?"PASS":"FAIL");
-    return pass && pass_ext;
+    // determinism: same call twice
+    std::vector<float> yo_e2(n_rows,0.0f);
+    opt.gemv_rows(tc.type, weights.data(), x_ext.data(), q8k_n?xq8k_e.data():nullptr, q80_n?xq80_e.data():nullptr, yo_e2.data(), n_rows, k, 0, false);
+    double max_det=0.0; for(uint32_t r=0;r<n_rows;r++){ double d=std::fabs((double)yo_e[r]-(double)yo_e2[r]); if(d>max_det) max_det=d; }
+    const bool pass_det = (max_det == 0.0);
+    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|ext-act|=%g max|det|=%g %s\n", tc.name, max_opt_scalar, max_scalar_ref, max_ext, max_det, (pass&&pass_ext&&pass_det)?"PASS":"FAIL");
+    return pass && pass_ext && pass_det;
 }
 
 static Result bench_one(const TypeCase& tc, const moksha::KernelTable& scalar, const moksha::KernelTable& opt,
