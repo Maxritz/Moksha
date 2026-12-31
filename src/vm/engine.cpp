@@ -3128,8 +3128,6 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 float* qb_raw = pf_q_ + static_cast<size_t>(b) * q_stride;
                 float* kb     = pf_k_ + static_cast<size_t>(b) * k_dim;
                 float* vb     = pf_v_ + static_cast<size_t>(b) * v_dim;
-                float* aob    = pf_attn_out_ + static_cast<size_t>(b) * ao_dim;
-
                 if (lb.q_bias_f32) {
                     for (uint32_t i = 0; i < q_stride; ++i) qb_raw[i] += lb.q_bias_f32[i];
                 }
@@ -3173,21 +3171,39 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                     rope_inplace_scaled(kernels_, kb, hp_.n_kv_heads, kd, hp_.rope_dim,
                                         base_pos + b, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
                 }
-
                 if (trace::wants(base_pos + b)) {
                     trace::tensor("q_post_rope", l, qb, hp_.n_heads * kd, base_pos + b);
                     trace::tensor("k_post_rope", l, kb, hp_.n_kv_heads * kd, base_pos + b);
                     trace::tensor("v_pre_kv", l, vb, hp_.n_kv_heads * vd, base_pos + b);
                 }
-                PHASE_BEGIN(pf_attn_ns);
-                kv_.store_kv(l, base_pos + b, kb, vb);
-                kv_.attention_decode(l, base_pos + b, kernels_, pool_, qb, aob);
-                PHASE_END(pf_attn_ns);
-                if (trace::wants(base_pos + b)) {
-                    trace::tensor("attn_heads", l, aob, ao_dim, base_pos + b);
-                }
+            }
 
+            PHASE_BEGIN(pf_attn_ns);
+            // Batched prefill attention (SHERLOCK-PF: attn/loop was 21-23%
+            // of prefill wall as B pool dispatches per layer): every token's
+            // Q/K/V is prepped above (bias/norm/RoPE per token, single
+            // token's q de-interleave uses q_buf_ so it must stay inside
+            // that loop); then ALL K/V are stored, then ONE pool dispatch
+            // over the (B x n_heads) tile space. Per-(token,head) math is
+            // identical to the single-token path (same accumulation order);
+            // only the dispatch granularity changed.
+            for (uint32_t b = 0; b < B; ++b) {
+                kv_.store_kv(l, base_pos + b,
+                             pf_k_ + static_cast<size_t>(b) * k_dim,
+                             pf_v_ + static_cast<size_t>(b) * v_dim);
+            }
+            kv_.attention_decode_batch(l, base_pos, B, kernels_, pool_, pf_q_, pf_attn_out_);
+            PHASE_END(pf_attn_ns);
+
+            for (uint32_t b = 0; b < B; ++b) {
+                if (trace::wants(base_pos + b)) {
+                    trace::tensor("attn_heads", l, pf_attn_out_ + static_cast<size_t>(b) * ao_dim,
+                                  ao_dim, base_pos + b);
+                }
+                float* aob = pf_attn_out_ + static_cast<size_t>(b) * ao_dim;
                 if (lb.wq_has_interleaved_gate) {
+                    const uint32_t q_dim    = hp_.n_heads * kd;
+                    const uint32_t z_stride = (ao_dim > q_dim) ? ao_dim : q_dim;
                     const float* z    = pf_z_gate_ + static_cast<size_t>(b) * z_stride;
                     const uint32_t gn = (ao_dim < q_dim) ? ao_dim : q_dim;
                     for (uint32_t i = 0; i < gn; ++i) {

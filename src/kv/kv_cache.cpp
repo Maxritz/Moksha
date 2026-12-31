@@ -826,6 +826,170 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
     pool.parallel_for_tiles(hp_.n_heads, head_fn, &task);
 }
 
+// Batched prefill attention. Identical per-head math to attention_decode,
+// but the tile space is (B x n_heads): one pool dispatch for the whole
+// chunk instead of B. Token b's K/V MUST already be stored at base_pos+b.
+// Bit-exactness: each head-task reads only its own token's q and the same
+// KV cells the single-token path reads (positions <= base_pos+b), and the
+// online-softmax accumulation order per (token, head) is unchanged.
+void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t B,
+                                     const KernelTable& kernels, ThreadPool& pool,
+                                     const float* q_heads, float* attn_out) noexcept {
+    if (layer >= n_kv_layers_ || layer_caps_[layer] == 0 || B == 0) {
+        std::memset(attn_out, 0, static_cast<size_t>(B) * hp_.n_heads *
+                    hp_.eff_v_head_dim() * sizeof(float));
+        return;
+    }
+
+    struct BatchHeadTask {
+        KvCache*           self;
+        const KernelTable* kernels;
+        uint32_t           layer;
+        uint32_t           base_pos;
+        uint32_t           B;
+        uint32_t           n_heads;
+        const float*       q_heads;
+        float*             attn_out;
+    };
+
+    BatchHeadTask task{this, &kernels, layer, base_pos, B, hp_.n_heads, q_heads, attn_out};
+
+    auto head_fn = [](uint32_t tile, uint32_t, void* raw) noexcept {
+        auto* c   = static_cast<BatchHeadTask*>(raw);
+        auto* self = c->self;
+        const uint32_t b   = tile / c->n_heads;
+        const uint32_t h   = tile % c->n_heads;
+        const uint32_t seq_pos = c->base_pos + b;
+        const uint32_t cap    = self->layer_caps_[c->layer];
+        const int32_t  aslot  = self->attn_layer_slot_[c->layer];
+        const uint32_t kd     = self->hp_.head_dim;
+        const uint32_t vd     = self->hp_.eff_v_head_dim();
+        const uint32_t gqa    = self->hp_.n_heads / self->hp_.n_kv_heads;
+        const uint32_t kh     = h / gqa;
+        const float    inv_sq = 1.0f / std::sqrt(static_cast<float>(kd));
+
+        MOKSHA_ALIGN64 float q_rot[kMaxHeadDim];
+        MOKSHA_ALIGN64 block_q8_0 q_q8[kMaxHeadDim / 32];
+        MOKSHA_ALIGN64 float acc_rot[kMaxHeadDim]   = {};
+        MOKSHA_ALIGN64 float acc_exact[kMaxHeadDim] = {};
+        bool any_rot   = false;
+        bool any_exact = false;
+
+        const float* q_src  = c->q_heads + (static_cast<size_t>(b) * c->n_heads + h) * kd;
+        const uint64_t seed = make_kv_head_seed(c->layer, kh);
+
+        if (self->k_mode_ == MOKSHA_KV_FP16) {
+            std::memcpy(q_rot, q_src, kd * sizeof(float));
+        } else {
+            turbo_rotate(q_src, q_rot, kd, seed);
+            if (kd % 32 == 0) {
+                c->kernels->quantize_q8_0(q_rot, q_q8, kd, nullptr);
+            }
+        }
+
+        const uint32_t win = (c->layer < self->hp_.n_layers)
+                                 ? self->hp_.layers[c->layer].sliding_window
+                                 : self->hp_.swa_window;
+        uint32_t start_t = (win > 0 && seq_pos >= win) ? (seq_pos + 1 - win) : 0u;
+        if (seq_pos >= cap && start_t < seq_pos + 1 - cap) {
+            start_t = seq_pos + 1 - cap;
+        }
+        const uint32_t span = seq_pos - start_t + 1;
+
+        float m_prev = -1e30f;
+        float l_prev = 0.0f;
+
+        auto attend_pos = [&](uint32_t t, bool not_first) noexcept {
+            const bool is_exact = self->use_exact_islands_ && (aslot >= 0) &&
+                                  ((t < kExactSinkSlots) || ((seq_pos - t) < kExactLocalWindow));
+            float score = 0.0f;
+            const void* v_ptr = nullptr;
+            if (is_exact) {
+                const uint32_t ai    = static_cast<uint32_t>(aslot);
+                const uint32_t eslot = (t < kExactSinkSlots)
+                                           ? t
+                                           : (kExactSinkSlots + (t & (kExactLocalRing - 1u)));
+                const uint32_t sq = self->pos_slot_of(seq_pos);
+                const void* k_ptr = self->exact_k_ptr_seq(sq, ai, eslot, kh);
+                v_ptr             = self->exact_v_ptr_seq(sq, ai, eslot, kh);
+                score             = dot_rotated_q_key(MOKSHA_KV_FP16, q_src, nullptr, k_ptr, kd) * inv_sq;
+            } else {
+                const uint32_t rpos  = t % cap;
+                const void*    k_ptr = self->key_slot_ptr(c->layer, rpos, kh);
+                v_ptr                = self->val_slot_ptr(c->layer, rpos, kh);
+                score                = dot_rotated_q_key(self->k_mode_, q_rot, q_q8, k_ptr, kd) * inv_sq;
+            }
+
+            const float m_new = (score > m_prev) ? score : m_prev;
+            const float alpha = std::exp(m_prev - m_new);
+            const float p_t   = std::exp(score - m_new);
+
+            if (not_first) {
+                if (any_rot) {
+                    for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
+                }
+                if (any_exact) {
+                    for (uint32_t i = 0; i < vd; ++i) acc_exact[i] *= alpha;
+                }
+            }
+            if (is_exact) {
+                madd_rotated_value(MOKSHA_KV_FP16, p_t, v_ptr, vd, acc_exact);
+                any_exact = true;
+            } else {
+                madd_rotated_value(self->v_mode_, p_t, v_ptr, vd, acc_rot);
+                any_rot = true;
+            }
+
+            l_prev = l_prev * alpha + p_t;
+            m_prev = m_new;
+        };
+
+        const uint32_t top_m = self->head_top_m_set_ ? self->head_top_m(c->layer, h)
+                                                     : self->sparse_top_m_;
+        if (top_m > 0 && span > top_m) {
+            MOKSHA_ALIGN64 float q_sketch_vec[kMaxHeadDim];
+            const float* q_for_sketch = q_rot;
+            if (self->k_mode_ == MOKSHA_KV_FP16 && (kd % 16 == 0)) {
+                turbo_rotate(q_src, q_sketch_vec, kd, seed);
+                q_for_sketch = q_sketch_vec;
+            }
+            uint32_t sparse_pos[KvFetchIndex::kMaxRecallM];
+            const uint32_t n_sel = self->fetch_idx_.select_sparse_positions(
+                c->layer, kh, start_t, seq_pos, q_for_sketch, kd,
+                top_m, sparse_pos);
+
+            for (uint32_t idx = 0; idx < n_sel; ++idx) {
+                attend_pos(sparse_pos[idx], idx > 0);
+            }
+        } else {
+            for (uint32_t t = start_t; t <= seq_pos; ++t) {
+                attend_pos(t, t > start_t);
+            }
+        }
+
+        const float inv_l = (l_prev > 0.0f) ? (1.0f / l_prev) : 0.0f;
+        float* out_h      = c->attn_out + (static_cast<size_t>(b) * c->n_heads + h) * vd;
+
+        if (any_rot) {
+            for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= inv_l;
+            if (self->v_mode_ == MOKSHA_KV_FP16) {
+                std::memcpy(out_h, acc_rot, vd * sizeof(float));
+            } else {
+                turbo_unrotate(acc_rot, out_h, vd, seed ^ 0x56414C5545534545ULL);
+            }
+            if (any_exact) {
+                for (uint32_t i = 0; i < vd; ++i) out_h[i] += acc_exact[i] * inv_l;
+            }
+        } else if (any_exact) {
+            for (uint32_t i = 0; i < vd; ++i) out_h[i] = acc_exact[i] * inv_l;
+        } else {
+            std::memset(out_h, 0, vd * sizeof(float));
+        }
+    };
+
+    pool.parallel_for_tiles(B * hp_.n_heads, head_fn, &task);
+}
+
 void KvCache::gdn_conv1d_silu_inplace(uint32_t layer, float* x_inout, uint32_t conv_channels,
                                       const float* conv_weight, const float* conv_bias) noexcept {
     if (!gdn_state_ || gdn_conv_floats_ == 0 || conv_channels == 0 || conv_channels > conv_max_ch_ ||

@@ -28,7 +28,16 @@ public:
     static constexpr uint32_t kMaxHeadDim       = 1024;
     static constexpr uint32_t kExactSinkSlots   = 4;
     static constexpr uint32_t kExactLocalWindow = 16;
-    static constexpr uint32_t kExactLocalRing   = 32; // >= kExactLocalWindow + kMaxSpecSnapshots -> rollback-safe!
+    // >= kExactLocalWindow + kPrefillChunk + kMaxSpecSnapshots -> the batched
+    // prefill path stores a whole kPrefillChunk(=32)-token chunk's KV BEFORE
+    // running that chunk's attention (one pool dispatch over B x n_heads).
+    // With a 32-slot ring, storing token t overwrote the cell holding t-32,
+    // so tokens earlier in the chunk read clobbered exact-local cells for
+    // their last-window positions (measured: batched-vs-interleaved layer
+    // traces diverged at layer 1 attn_heads; the traced last token matched,
+    // proving only in-chunk earlier tokens were hit). 64 = 16 window + 32
+    // in-flight chunk + 8 spec snapshots + margin.
+    static constexpr uint32_t kExactLocalRing   = 64;
     static constexpr uint32_t kExactSlotsPerLayer = kExactSinkSlots + kExactLocalRing;
 
     static size_t estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_len,
@@ -151,6 +160,17 @@ public:
 
     void attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTable& kernels,
                           ThreadPool& pool, const float* q_heads, float* attn_out) noexcept;
+
+    // Batched prefill attention: B tokens at consecutive positions
+    // [base_pos .. base_pos+B). Call AFTER all B tokens' K/V have been
+    // stored for this layer (store_kv per token first). One pool dispatch
+    // covers all B*n_heads head-tasks instead of B dispatches of n_heads
+    // (SHERLOCK-PF: attn/loop was 21-23% of prefill wall as B pool syncs).
+    // q_heads/attn_out are [B x n_heads x dim] row-major; token b's KV was
+    // stored at base_pos+b BEFORE this call.
+    void attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t B,
+                                const KernelTable& kernels, ThreadPool& pool,
+                                const float* q_heads, float* attn_out) noexcept;
 
     void gdn_conv1d_silu_inplace(uint32_t layer, float* x_inout, uint32_t conv_channels,
                                  const float* conv_weight, const float* conv_bias) noexcept;
