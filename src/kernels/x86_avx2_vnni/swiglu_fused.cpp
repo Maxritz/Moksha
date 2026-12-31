@@ -128,6 +128,10 @@ MOKSHA_TARGET_AVX2 void avx2_fused_gate_up(const KernelTable& kt, GgmlType gate_
             avx2_act_fused(act, g_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         } else if (act == ActKind::GELU) {
             avx2_act_fused(ActKind::GELU, u_tile, nullptr, hidden_out + r, chunk, kt.swiglu_limit);
+        } else if (act == ActKind::SWIGLU || act == ActKind::SWIGLU_OAI) {
+            // Missing gate for gated activation: do not silently run a different activation.
+            // Zero output so the fault is visible, not hidden as plausible wrong values.
+            std::memset(hidden_out + r, 0, chunk * sizeof(float));
         } else {
             avx2_act_fused(ActKind::RELU2, u_tile, u_tile, hidden_out + r, chunk, kt.swiglu_limit);
         }
