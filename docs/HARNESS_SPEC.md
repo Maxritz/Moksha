@@ -524,3 +524,25 @@ harness_runs/<timestamp>_<case_id>/
 - If backend unsupported for case: `UNSUPPORTED`.
 - If non-deterministic output: `NONDETERMINISTIC` with diff.
 - If model/arch unsupported: report explicit reason.
+
+
+## Agent/human ergonomics (make improvement easy)
+
+- **compare --diff**: side-by-side baseline/candidate deltas (time/bytes/calls/max_diff) and what changed.
+- **Regression bisect**: locate first bad impl/commit/knob by binary search over cases.
+- **Capability matrix**: from J-HW show required vs available vs missing; runnable impls/cases now.
+- **Bottleneck hints**: rule-based classification (dispatch-bound, BW-bound, latency-bound, transfer-bound, cache-miss-bound) from JTAG.
+- **Knob catalog**: per component tunable knobs (threads, tile, batch, layout, cache, precision) with safe ranges/defaults.
+- **Replay bundle**: case+inputs+env+command+report packaged for exact reproduction.
+- **Golden corpus**: fixed prompts/models/slices for correctness/perf tracking.
+- **Config snapshot/diff**: full resolved config/switches/env in every report; diff between runs.
+- **Actionable next-step field**: machine-readable `next_actions[]`.
+- **Failure triage**: group by taxonomy with first failing JTAG/checksum location.
+- **Notes/annotations**: attach human/agent note to run/case.
+- **Artifact links**: JTAG jsonl, logs, binaries, commit, research-queue item.
+- **Budget/threshold profiles**: per-target budgets (ms/token, GB/s, max RAM) for pass/fail.
+- **Watch mode**: rerun selected cases on change; alert on regression.
+- **Compatibility matrix**: model/quant/backend support from actual runs.
+- **Stable CLI/JSON**: versioned schema (`schema_version`) for agent tooling.
+- **Dry-run/validate**: validate case/adapter manifests without executing.
+- **Index/search**: query runs by case, impl, model, quant, machine, verdict.
