@@ -585,3 +585,37 @@ dot_rotated_q_key + madd_rotated_value, and the ring-slot pointer
 arithmetic (pos_slot_of/exact_k_ptr_seq per attend). Hoisting the
 mode dispatch to a per-head function pointer (set once per head-task,
 not per attend) is the next candidate.
+
+### 14.13 attn ablation instrument + F16C K/V encode (2027-01-01)
+
+Two changes (d160902), instrument first:
+
+1. MOKSHA_ATTN_ABLATE=1 (env-gated, default off, instrument only) in
+both attend_pos loops: constant score + constant madd weight removes
+the softmax math cost with identical loop structure. Measured (s1-mini
+256-tok prefill): attn_batch 193.1 -> 121.6 ms. So exp+rescale = 37%
+of attn_batch (already minimal after the 6665936 exp-skip); dot +
+madd + slot math = 121.6 ms. The attention win therefore moved to
+kv_store.
+
+2. kv_store was 76.3 ms / 5632 store_kv calls = 13.5 us per
+token-layer. Root cause: encode_rotated_kv's FP16 path is a SCALAR
+fp32_to_fp16 loop (~2.4M conversions per prefill over K/V stores).
+Fix: encode_fp16_f16c - _mm256_cvtps_ph, 8 lanes/op,
+round-to-nearest-even = the scalar rounding (bit-identical).
+
+Measured: kv_store 76.3 -> 61.6 ms (-19%); attn/loop 269 -> 258 ms.
+s1-mini CLI prefill 119.2 -> 120.4 tok/s, hash-identical vs frozen
+binary (moksha_ref_enc.exe). MiniCPM 46.4 -> 46.5 hash-identical.
+44/44 ctest, gateA, test_iq, selfcheck ALL PASS.
+
+Also in d160902: dot_rotated_q_key / madd_rotated_value now cache
+detect_cpu_features() in function-local statics (up to 4 cross-TU
+calls per attend removed). Measured NOISE-LEVEL on attn_batch
+(189.2 -> 187.5-197.1 across runs): kept because it is semantically
+identical and strictly less work, recorded honestly as no win.
+
+attn_batch residual ~196 ms / 4.4M attends = ~44 ns/attend, of which
+~16 ns is exp (measured by ablation). Next candidates: the exact-ring
+eslot branch mispredict (is_exact flips per position between sink /
+local-ring / compressed), and key_slot_ptr addressing.
