@@ -301,7 +301,8 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                 if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
                 const float d    = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
                 const float dmin = fp16_to_fp32(wb[b].dmin) * x_q8k[b].d;
-                int32_t sum_sc = 0, sum_min = 0;
+                __m256i acc_sc = _mm256_setzero_si256();
+                int32_t sum_min = 0;
 
                 for (int chunk = 0; chunk < 2; ++chunk) {
                     const __m256i qp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qs + chunk * 32));
@@ -311,21 +312,15 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                         const __m256i w2 = _mm256_and_si256(_mm256_srli_epi16(qp, 2 * shift), mask2);
                         const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + sb0 * 16));
                         const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(w2, xv), ones16);
-
-                        __m128i plo = _mm256_castsi256_si128(p32);
-                        __m128i phi = _mm256_extracti128_si256(p32, 1);
-                        plo = _mm_hadd_epi32(plo, plo);
-                        plo = _mm_hadd_epi32(plo, plo);
-                        phi = _mm_hadd_epi32(phi, phi);
-                        phi = _mm_hadd_epi32(phi, phi);
-
-                        sum_sc  += (wb[b].scales[sb0] & 0x0F) * _mm_cvtsi128_si32(plo) +
-                                   (wb[b].scales[sb1] & 0x0F) * _mm_cvtsi128_si32(phi);
+                        const int sc0 = (wb[b].scales[sb0] & 0x0F);
+                        const int sc1 = (wb[b].scales[sb1] & 0x0F);
+                        const __m256i sv = _mm256_set_epi32(sc1,sc1,sc1,sc1, sc0,sc0,sc0,sc0);
+                        acc_sc = _mm256_add_epi32(acc_sc, _mm256_mullo_epi32(p32, sv));
                         sum_min += (wb[b].scales[sb0] >> 4) * x_q8k[b].bsums[sb0] +
                                    (wb[b].scales[sb1] >> 4) * x_q8k[b].bsums[sb1];
                     }
                 }
-                total += d * static_cast<float>(sum_sc) - dmin * static_cast<float>(sum_min);
+                total += d * (float)hsum256_i32(acc_sc) - dmin * (float)sum_min;
             }
             y_out[r] = total;
         }
