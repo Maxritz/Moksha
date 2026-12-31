@@ -340,7 +340,8 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                 int8_t sc[16];
                 unpack_q3_sc(wb[b].scales, sc);
                 const __m256i hmv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].hmask));
-                int32_t isum = 0;
+                __m256i acc = _mm256_setzero_si256();
+                int32_t isum_corr = 0;
 
                 for (int chunk = 0; chunk < 2; ++chunk) {
                     const __m256i qp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qs + chunk * 32));
@@ -352,20 +353,14 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                         const __m256i wu3  = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qp, 2 * shift), mask2), hi);
                         const __m256i xv   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + sb0 * 16));
                         const __m256i p32  = _mm256_madd_epi16(_mm256_maddubs_epi16(wu3, xv), ones16);
-
-                        __m128i plo = _mm256_castsi256_si128(p32);
-                        __m128i phi = _mm256_extracti128_si256(p32, 1);
-                        plo = _mm_hadd_epi32(plo, plo);
-                        plo = _mm_hadd_epi32(plo, plo);
-                        phi = _mm_hadd_epi32(phi, phi);
-                        phi = _mm_hadd_epi32(phi, phi);
-
-                        const int32_t d0 = _mm_cvtsi128_si32(plo) - 4 * x_q8k[b].bsums[sb0];
-                        const int32_t d1 = _mm_cvtsi128_si32(phi) - 4 * x_q8k[b].bsums[sb1];
-                        isum += sc[sb0] * d0 + sc[sb1] * d1;
+                        const int sc0 = sc[sb0];
+                        const int sc1 = sc[sb1];
+                        const __m256i sv = _mm256_set_epi32(sc1,sc1,sc1,sc1, sc0,sc0,sc0,sc0);
+                        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(p32, sv));
+                        isum_corr += 4 * (sc0 * (int)x_q8k[b].bsums[sb0] + sc1 * (int)x_q8k[b].bsums[sb1]);
                     }
                 }
-                total += d * static_cast<float>(isum);
+                total += d * (float)(hsum256_i32(acc) - isum_corr);
             }
             y_out[r] = total;
         }
