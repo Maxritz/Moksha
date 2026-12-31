@@ -669,3 +669,36 @@ Batch GEMM coverage now: Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, Q2_K, IQ3_S,
 F32 (+F16/BF16 earlier). Remaining fallthroughs: IQ2_*, IQ1_*, TQ*
 (exotic low-bit, lower model coverage), Q1_0/PQ/Q2_0/PTQ (degenerate
 1-bit types).
+
+### 14.16 qwen tokenizer failure root-caused + ternary scale guard (2027-01-01)
+
+Investigation (58bd074), by dumping the GGUF KV + tensor sections
+directly with a python parser (docs: the tools were added under
+Temp/opencode/):
+
+1. D:\qwen-tq2-fixed.gguf: 530 KVs, all bitnet/qwen metadata, ZERO
+   tokenizer arrays. Tokenizer::init refusal was CORRECT - the file is
+   stripped. The tokenizer for this checkpoint lives in
+   E:\qwen-tq1-tok.gguf (tokens x151936 + merges x151387).
+
+2. E:\qwen-tq1-tok.gguf loads but generated garbage text. Measured
+   root cause: ~5.8% of TQ1_0 block scales (14998/257688 sampled,
+   IDENTICAL count in all three qwen-tq1* files) are NaN - converter
+   artifact, weights poisoned end to end. The tq2 file's TQ2_0 scales
+   are finite but carry outliers like 2700.0 (typical 0.01): its
+   per-tensor scale KV says absmean but the block d fields disagree.
+
+3. bitnet-b1.58-2B-4T-TQ2_0.gguf refuses with 'architecture bitnet is
+   not implemented' - correct (no tensor contract), separate backlog
+   item if that arch is ever wanted.
+
+Fix shipped: engine-init scan of every TQ1_0/TQ2_0 tensor's block-scale
+fp16 headers (sampled to <=64K reads per tensor; mmap fast path, pread
+fallback). Non-finite scale -> loud refusal with a precise diagnostic
+instead of silent garbage. s1-mini IQ3_M generation HASH-IDENTICAL vs
+frozen binary: the guard does not touch valid models. 44/44 ctest,
+gateA, selfcheck ALL PASS.
+
+Backlog status: qwen-tq2 tokenizer item CLOSED (refusal correct, files
+corrupt upstream - the fix is a better converter, not an engine
+change). Llama-1B speculation rejections (5/122) still open.
