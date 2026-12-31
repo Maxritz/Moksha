@@ -650,3 +650,22 @@ test_iq, selfcheck ALL PASS.
 
 Remaining GEMV fallthroughs: Q2_K, IQ2_*, IQ1_*, TQ*, F16/BF16 done
 earlier, Q1_0/PQ/Q2_0/PTQ (degenerate 1-bit types, low value).
+
+### 14.15 Q2_K batch GEMM (2027-01-01)
+
+Decode-once branch (076f498), same structure as Q3_K/Q4_K: per
+(row, superblock) decode the 8 two-bit weight planes, the per-pair
+scale broadcasts and the mn values ONCE, per token only
+maddubs/madd/mullo + the scalar min-correction. d and dmin formed as
+fp32 products first - the association rule the Q3_K parity-gate catch
+codified - and the B=8 batch-vs-gemv parity gate passed on the FIRST
+probe run (no rework needed this time).
+
+Measured (1024x3072 12T): fallthrough 175.2 GF (MOKSHA_NO_Q2K_BATCH=1)
+-> 302.4 GF at B=32 (1.7x). B=8 256, B=16 277. 44/44 ctest, gateA,
+test_iq, selfcheck ALL PASS.
+
+Batch GEMM coverage now: Q8_0, Q4_K, Q5_K, Q6_K, Q3_K, Q2_K, IQ3_S,
+F32 (+F16/BF16 earlier). Remaining fallthroughs: IQ2_*, IQ1_*, TQ*
+(exotic low-bit, lower model coverage), Q1_0/PQ/Q2_0/PTQ (degenerate
+1-bit types).
