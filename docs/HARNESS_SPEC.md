@@ -433,3 +433,51 @@ harness_runs/<timestamp>_<case_id>/
 - `baseline check` compares median_ns (or tok/s) and max_diff.
 - PERF_REGRESSION when slowdown > `--threshold-pct` and verify PASS.
 - VERIFY_FAIL takes precedence.
+
+## Flow contract (normative, end-to-end)
+
+### 1) Case resolution
+- `harness show/run` loads `case.json` (or built-in case generator).
+- Generator produces deterministic inputs from `seed + shape + quant + layout + cache_mode`.
+- Inputs are materialized as named buffers with metadata: `{name, dtype/quant, shape, stride, alignment, bytes}`.
+
+### 2) Prepare
+- Harness instantiates baseline/candidate adapter by `impl`.
+- `prepare(case)` returns handle + declared supported formats.
+- Prepare cost measured separately (JTAG `J-PREPARE`).
+
+### 3) Layout negotiation
+- If impl requires different layout/quant packing, harness inserts explicit conversion stage (`J-CONVERT`) with bytes+ns recorded.
+- No silent conversion inside adapter.
+
+### 4) Run
+- Harness runs warmup (`runs.warmup`) then measured runs (`runs.measure`).
+- Each run emits JTAG records.
+- Cache mode: `cold` => flush/reload buffers per run; `warm` => reuse.
+
+### 5) Verify
+- Compare candidate outputs to reference using case tolerance.
+- Checksums recorded at stage boundaries.
+- Verify failure => exit 1, no perf claim.
+
+### 6) Report/baseline
+- Write `case.json`, `jtag.jsonl`, `report.json`, `report.md`, logs.
+- Baseline key includes machine_id + build_commit + impl version + case_id.
+
+## External adapter protocol (normative)
+- Adapter manifest: `adapters/<name>/adapter.json` (`name,version,kind,command,supports`).
+- Harness invokes command with `--case case.json --input <dir> --output <dir>`.
+- Adapter writes `outputs/*` + `jtag.jsonl` + `result.json` (status, checksums, stats).
+- Harness owns correctness comparison when reference output exists.
+- Timeout/exit code mapped to failure taxonomy.
+
+## Ownership/lifetime
+- Harness owns input/output buffers and frees after run.
+- Adapter may allocate internal buffers; must report bytes and free in `cleanup`.
+- Shared buffers are read-only unless case declares in-place.
+
+## Known limits (must be reported, not hidden)
+- If no reference exists: mark `UNVERIFIED_REFERENCE` (not PASS).
+- If backend unsupported for case: `UNSUPPORTED`.
+- If non-deterministic output: `NONDETERMINISTIC` with diff.
+- If model/arch unsupported: report explicit reason.
