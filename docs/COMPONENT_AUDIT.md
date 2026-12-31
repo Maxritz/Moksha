@@ -199,3 +199,31 @@ For every component above:
 7. record evidence in docs/TODO.md + this file
 
 **No component is “done” without a harness number.**
+
+### 14.1 IQ GEMV rewrite campaign (complete, 2026-12-31)
+
+All 9 IQ quant GEMV paths rewritten from scratch as true AVX2 q8_K dots
+(technique verified against `sources/llama.cpp/ggml/src/ggml-cpu/arch/x86/quants.c`;
+grid/sign tables verified byte-identical to `ggml-common.h`). Every kernel:
+standalone 64-seed integer-exact check -> selfcheck (opt-scalar = 0 or float-ULP,
+f32-ref, extreme-activation, determinism, batch4 parity) -> gateA -> 44/44 ctest
+-> committed with before/after numbers (rows=256, k=4096, iters=200, 1T ceiling ~32-34 GB/s):
+
+| type | scalar GB/s | AVX2 GB/s | speedup | commit |
+|---|---|---|---|---|
+| IQ2_XXS | 0.50 | 3.91-4.10 | ~8.0x | ca6bb9b |
+| IQ2_XS | 0.59 | 4.10-4.14 | ~6.9x | 8a40003 |
+| IQ2_S | 0.63 | 5.19 | 8.25x | 39b1ee8 |
+| IQ3_XXS | 0.73 | 4.84 | 6.66x | 9779783 |
+| IQ3_S | 0.75 | 4.08-4.18 | ~5.5x | d97fc0e |
+| IQ1_S | 0.49 | 2.22 | 4.58x | cc91be9 |
+| IQ1_M | 0.43 | 2.03 | 4.73x | cc91be9 |
+
+Bugs found in old code and fixed during the campaign (mandate: rewrite, not patch):
+- IQ3_S: broken hand-rolled hsum (no-op shuffle selector -> `2*(t0+t2)`).
+- IQ3_XXS: scalar q8_K factor 0.125 where GGML + own dequant use 0.25 (2x error).
+- IQ1_S/IQ1_M scalar q8_K: `iq1s_grid` indexed as byte offset (8x stride error)
+  while the dequant path used correct element indexing.
+
+Correctness anchors all green at each landing: `test_iq_kernels` (in ctest),
+`test_gateA_kernels`, `moksha-kernel-harness --selfcheck` ALL PASS.
