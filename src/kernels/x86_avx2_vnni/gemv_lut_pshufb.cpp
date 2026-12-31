@@ -214,45 +214,50 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
         for (size_t r = 0; r < n_rows; ++r) {
             const uint8_t* wr = w_base + r * row_bytes;
             float total = 0.0f;
-            for (size_t b = 0; b < nb; ++b) {
+            size_t b = 0;
+            for (; b + 2 <= nb; b += 2) {
                 if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
-                float dw = 0.0f, mw = 0.0f;
-                uint32_t qh_u32 = 0;
-                const uint8_t* qs_ptr = nullptr;
+                auto process_q5 = [&](size_t bi, float& out_dw, float& out_mw, float& out_dx, __m256i& out_ud, __m256i& out_xs) {
+                    uint32_t qh_u32 = 0; const uint8_t* qs_ptr = nullptr;
+                    if (w_type == GgmlType::Q5_0) { const auto* wb = reinterpret_cast<const block_q5_0*>(wr) + bi; out_dw = fp16_to_fp32(wb->d); out_mw = 0.0f; std::memcpy(&qh_u32, wb->qh, sizeof(uint32_t)); qs_ptr = wb->qs; }
+                    else { const auto* wb = reinterpret_cast<const block_q5_1*>(wr) + bi; out_dw = fp16_to_fp32(wb->d); out_mw = fp16_to_fp32(wb->m); std::memcpy(&qh_u32, wb->qh, sizeof(uint32_t)); qs_ptr = wb->qs; }
+                    out_dx = fp16_to_fp32(x_q80[bi].d);
+                    const __m128i q16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_ptr));
+                    const __m256i wu4 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q16,4),_mm_set1_epi8(0x0F)), _mm_and_si128(q16,_mm_set1_epi8(0x0F)));
+                    const __m256i qhv = _mm256_set1_epi32(static_cast<int32_t>(qh_u32));
+                    const __m256i hi5 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(qhv, shuf_qh), bit_sel), bit_sel), bit16);
+                    const __m256i wu5 = _mm256_or_si256(wu4, hi5);
+                    const __m256i xv  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[bi].qs));
+                    out_ud = _mm256_madd_epi16(_mm256_maddubs_epi16(wu5, xv), ones16);
+                    out_xs = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16);
+                };
+                float dw0,mw0,dx0,dw1,mw1,dx1; __m256i ud0,xs0,ud1,xs1;
+                process_q5(b, dw0,mw0,dx0,ud0,xs0);
+                process_q5(b+1,dw1,mw1,dx1,ud1,xs1);
                 if (w_type == GgmlType::Q5_0) {
-                    const auto* wb = reinterpret_cast<const block_q5_0*>(wr) + b;
-                    dw = fp16_to_fp32(wb->d);
-                    std::memcpy(&qh_u32, wb->qh, sizeof(uint32_t));
-                    qs_ptr = wb->qs;
+                    total += (dw0*dx0) * (float)hsum256_i32(_mm256_sub_epi32(ud0, _mm256_slli_epi32(xs0,4)));
+                    total += (dw1*dx1) * (float)hsum256_i32(_mm256_sub_epi32(ud1, _mm256_slli_epi32(xs1,4)));
                 } else {
-                    const auto* wb = reinterpret_cast<const block_q5_1*>(wr) + b;
-                    dw = fp16_to_fp32(wb->d);
-                    mw = fp16_to_fp32(wb->m);
-                    std::memcpy(&qh_u32, wb->qh, sizeof(uint32_t));
-                    qs_ptr = wb->qs;
+                    total += (dw0*dx0)*(float)hsum256_i32(ud0) + (mw0*dx0)*(float)hsum256_i32(xs0);
+                    total += (dw1*dx1)*(float)hsum256_i32(ud1) + (mw1*dx1)*(float)hsum256_i32(xs1);
                 }
-                const float dx    = fp16_to_fp32(x_q80[b].d);
+            }
+            for (; b < nb; ++b) {
+                if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                float dw=0.0f,mw=0.0f; uint32_t qh_u32=0; const uint8_t* qs_ptr=nullptr;
+                if (w_type == GgmlType::Q5_0) { const auto* wb = reinterpret_cast<const block_q5_0*>(wr) + b; dw=fp16_to_fp32(wb->d); std::memcpy(&qh_u32,wb->qh,sizeof(uint32_t)); qs_ptr=wb->qs; }
+                else { const auto* wb = reinterpret_cast<const block_q5_1*>(wr) + b; dw=fp16_to_fp32(wb->d); mw=fp16_to_fp32(wb->m); std::memcpy(&qh_u32,wb->qh,sizeof(uint32_t)); qs_ptr=wb->qs; }
+                const float dx = fp16_to_fp32(x_q80[b].d);
                 const __m128i q16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs_ptr));
-                const __m128i qlo = _mm_and_si128(q16, _mm_set1_epi8(0x0F));
-                const __m128i qhi = _mm_and_si128(_mm_srli_epi16(q16, 4), _mm_set1_epi8(0x0F));
-                const __m256i wu4 = _mm256_set_m128i(qhi, qlo);
-
-                const __m256i qhv  = _mm256_set1_epi32(static_cast<int32_t>(qh_u32));
-                const __m256i qhb  = _mm256_shuffle_epi8(qhv, shuf_qh);
-                const __m256i hi5  = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qhb, bit_sel), bit_sel), bit16);
-                const __m256i wu5  = _mm256_or_si256(wu4, hi5);
-                const __m256i xv   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
-
+                const __m256i wu4 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q16,4),_mm_set1_epi8(0x0F)), _mm_and_si128(q16,_mm_set1_epi8(0x0F)));
+                const __m256i qhv = _mm256_set1_epi32(static_cast<int32_t>(qh_u32));
+                const __m256i hi5 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(qhv, shuf_qh), bit_sel), bit_sel), bit16);
+                const __m256i wu5 = _mm256_or_si256(wu4, hi5);
+                const __m256i xv  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
                 const __m256i ud = _mm256_madd_epi16(_mm256_maddubs_epi16(wu5, xv), ones16);
                 const __m256i xs = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16);
-                if (w_type == GgmlType::Q5_0) {
-                    const int32_t dot = hsum256_i32(_mm256_sub_epi32(ud, _mm256_slli_epi32(xs, 4)));
-                    total += (dw * dx) * static_cast<float>(dot);
-                } else {
-                    const int32_t u_dot = hsum256_i32(ud);
-                    const int32_t x_sum = hsum256_i32(xs);
-                    total += (dw * dx) * static_cast<float>(u_dot) + (mw * dx) * static_cast<float>(x_sum);
-                }
+                if (w_type == GgmlType::Q5_0) total += (dw*dx) * (float)hsum256_i32(_mm256_sub_epi32(ud, _mm256_slli_epi32(xs,4)));
+                else total += (dw*dx)*(float)hsum256_i32(ud) + (mw*dx)*(float)hsum256_i32(xs);
             }
             y_out[r] = total;
         }
