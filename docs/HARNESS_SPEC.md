@@ -52,18 +52,18 @@ Perf numbers are invalid unless verify passes.
 ## Observability (ideology)
 
 - **Very light tracing**: tracing is gated/off by default; enabled only when requested (e.g. `MOKSHA_TRACE=1`). No hot-path overhead when off.
-- **Nice telemetry block** (always-available summary, human-readable): context/KV/layer passes, prefill tok/s+ms, decode tok/s+ms, arena used/cap, cache hits/misses/cold IO, speculation accepted, ARD panels, expert policy, substitution, dynamic depth, route digest.
+- **Nice telemetry block** (always-available summary, human-readable, backend-agnostic): context/KV/layer passes, prefill tok/s+ms, decode tok/s+ms, memory/arena used/cap, cache hits/misses/cold IO, speculation accepted, policy counters, route digest.
 - **Deep trace on demand**: per-op/per-stage JTAG counters (bytes, calls, us, %) only when tracing enabled.
 
 Example telemetry shape:
 
 ```text
---- Moksha Telemetry ---
+--- Telemetry ---
   Context         : 4096 tokens (KV 46.45 MiB) | layer passes/token: 12 | loop x1
   Prefill         : 130 tok in 1396.01 ms (93.1 tok/s)
   Decode          : 31 tok in 785.31 ms (39.5 tok/s)
-  Static Arena    : 49.94 MiB used / 200.30 MiB cap (frozen hot-path)
-  MoE L/P Cache   : L hits 1006/1008 | P hits 792, misses 0 | Cold I/O 0.00 MiB
+  Memory          : 49.94 MiB used / 200.30 MiB cap
+  Cache           : L hits 1006/1008 | P hits 792, misses 0 | Cold I/O 0.00 MiB
   Speculation     : 23 verify steps | 8 accepted tokens
   Route Digest    : ...
 ```
