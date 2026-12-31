@@ -282,42 +282,49 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
         const __m256i ones8 = _mm256_set1_epi8(1);
         const __m128i lo_mask = _mm_set1_epi8(0x0F);
         const size_t nb     = k / 32;
-        for (size_t r = 0; r < n_rows; ++r) {
+        size_t r = 0;
+        for (; r + 4 <= n_rows; r += 4) {
+            const auto* wb0 = reinterpret_cast<const block_q4_1*>(w_base + (r+0)*row_bytes);
+            const auto* wb1 = reinterpret_cast<const block_q4_1*>(w_base + (r+1)*row_bytes);
+            const auto* wb2 = reinterpret_cast<const block_q4_1*>(w_base + (r+2)*row_bytes);
+            const auto* wb3 = reinterpret_cast<const block_q4_1*>(w_base + (r+3)*row_bytes);
+            __m128 tot4 = _mm_setzero_ps();
+            for (size_t b = 0; b < nb; ++b) {
+                if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
+                const float dx = fp16_to_fp32(x_q80[b].d);
+                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
+                const __m256i xs = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16);
+                const int32_t x_sum = hsum256_i32(xs);
+                // row 0
+                const __m128i q0=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb0[b].qs));
+                const __m256i w0=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q0,4),lo_mask),_mm_and_si128(q0,lo_mask));
+                const int32_t u0=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w0,xv),ones16));
+                // row 1
+                const __m128i q1=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb1[b].qs));
+                const __m256i w1=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q1,4),lo_mask),_mm_and_si128(q1,lo_mask));
+                const int32_t u1=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w1,xv),ones16));
+                // row 2
+                const __m128i q2=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb2[b].qs));
+                const __m256i w2=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q2,4),lo_mask),_mm_and_si128(q2,lo_mask));
+                const int32_t u2=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w2,xv),ones16));
+                // row 3
+                const __m128i q3=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb3[b].qs));
+                const __m256i w3=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q3,4),lo_mask),_mm_and_si128(q3,lo_mask));
+                const int32_t u3=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w3,xv),ones16));
+
+                const float dw0=fp16_to_fp32(wb0[b].d), mw0=fp16_to_fp32(wb0[b].m);
+                const float dw1=fp16_to_fp32(wb1[b].d), mw1=fp16_to_fp32(wb1[b].m);
+                const float dw2=fp16_to_fp32(wb2[b].d), mw2=fp16_to_fp32(wb2[b].m);
+                const float dw3=fp16_to_fp32(wb3[b].d), mw3=fp16_to_fp32(wb3[b].m);
+                const __m128 v = _mm_setr_ps(dx*(dw0*(float)u0 + mw0*(float)x_sum), dx*(dw1*(float)u1 + mw1*(float)x_sum), dx*(dw2*(float)u2 + mw2*(float)x_sum), dx*(dw3*(float)u3 + mw3*(float)x_sum));
+                tot4 = _mm_add_ps(tot4, v);
+            }
+            _mm_storeu_ps(y_out + r, tot4);
+        }
+        for (; r < n_rows; ++r) {
             const auto* wb = reinterpret_cast<const block_q4_1*>(w_base + r * row_bytes);
             float total = 0.0f;
-            size_t b = 0;
-            for (; b + 4 <= nb; b += 4) {
-                if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
-                const float dw0=fp16_to_fp32(wb[b].d), mw0=fp16_to_fp32(wb[b].m), dx0=fp16_to_fp32(x_q80[b].d);
-                const float dw1=fp16_to_fp32(wb[b+1].d), mw1=fp16_to_fp32(wb[b+1].m), dx1=fp16_to_fp32(x_q80[b+1].d);
-                const float dw2=fp16_to_fp32(wb[b+2].d), mw2=fp16_to_fp32(wb[b+2].m), dx2=fp16_to_fp32(x_q80[b+2].d);
-                const float dw3=fp16_to_fp32(wb[b+3].d), mw3=fp16_to_fp32(wb[b+3].m), dx3=fp16_to_fp32(x_q80[b+3].d);
-                const __m128i q0=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b].qs));
-                const __m128i q1=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b+1].qs));
-                const __m128i q2=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b+2].qs));
-                const __m128i q3=_mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b+3].qs));
-                const __m256i xv0=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
-                const __m256i xv1=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b+1].qs));
-                const __m256i xv2=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b+2].qs));
-                const __m256i xv3=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b+3].qs));
-                const __m256i w0=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q0,4),lo_mask),_mm_and_si128(q0,lo_mask));
-                const __m256i w1=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q1,4),lo_mask),_mm_and_si128(q1,lo_mask));
-                const __m256i w2=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q2,4),lo_mask),_mm_and_si128(q2,lo_mask));
-                const __m256i w3=_mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q3,4),lo_mask),_mm_and_si128(q3,lo_mask));
-                const int32_t u0=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w0,xv0),ones16));
-                const int32_t s0=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv0),ones16));
-                const int32_t u1=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w1,xv1),ones16));
-                const int32_t s1=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv1),ones16));
-                const int32_t u2=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w2,xv2),ones16));
-                const int32_t s2=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv2),ones16));
-                const int32_t u3=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(w3,xv3),ones16));
-                const int32_t s3=hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv3),ones16));
-                total += (dw0*dx0)*(float)u0 + (mw0*dx0)*(float)s0;
-                total += (dw1*dx1)*(float)u1 + (mw1*dx1)*(float)s1;
-                total += (dw2*dx2)*(float)u2 + (mw2*dx2)*(float)s2;
-                total += (dw3*dx3)*(float)u3 + (mw3*dx3)*(float)s3;
-            }
-            for (; b < nb; ++b) {
+            for (size_t b = 0; b < nb; ++b) {
                 if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
                 const float dw = fp16_to_fp32(wb[b].d), mw = fp16_to_fp32(wb[b].m), dx = fp16_to_fp32(x_q80[b].d);
                 const __m128i q16 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b].qs));
