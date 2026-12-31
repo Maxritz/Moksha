@@ -1,4 +1,4 @@
-﻿#include "include/moksha.h"
+#include "include/moksha.h"
 #include "src/core/topology.h"
 #include "src/kernels/dispatch.h"
 #include "src/kernels/ggml_iq_tables.h"
@@ -75,6 +75,15 @@ struct Result {
 // dequant_q8K(x)[j] = xq8k[i].qs[j] * xq8k[i].d (GGML block_q8_K semantics).
 // Weight factors below are byte-identical to the GGML dequantize_row_* forms.
 // ============================================================================
+// O0 helper for Q4_K/Q5_K (identical to GGML get_scale_min_k4).
+static void o0_get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
+    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
+    else {
+        *d = (q[j+4] & 0xF) | ((q[j-4] >> 6) << 4);
+        *m = (q[j+4] >>  4) | ((q[j-0] >> 6) << 4);
+    }
+}
+
 static bool o0_oracle_dot(moksha::GgmlType type, const uint8_t* w_rows, size_t row_bytes,
                           const moksha::block_q8_K* xq8k, uint32_t n_rows, uint32_t k, float* y_out) {
     using namespace moksha;
@@ -257,6 +266,156 @@ static bool o0_oracle_dot(moksha::GgmlType type, const uint8_t* w_rows, size_t r
                     for (int j = 0; j < 8; ++j) acc += dl2 * ((long double)g2[j] + d2) * (long double)q8[ib*32 + 16 + j];
                     for (int j = 0; j < 8; ++j) acc += dl2 * ((long double)g3[j] + d3) * (long double)q8[ib*32 + 24 + j];
                     qs += 4; qh += 2;
+                }
+            }
+            break;
+        }
+        case GgmlType::Q2_K: {
+            const auto* b = reinterpret_cast<const block_q2_K*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d    = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const double mn   = (double)fp16_to_fp32(b[i].dmin) * (double)xq8k[i].d;
+                const uint8_t* q  = b[i].qs;
+                const int8_t* q8  = xq8k[i].qs;
+                int is = 0;
+                for (int n = 0; n < (int)QK_K; n += 128) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        // 4 groups of 16 lanes per 128-chunk; scales come in
+                        // pairs (dl/ml for q[l] then q[l+16]).
+                        uint8_t sc = b[i].scales[is++];
+                        double dl = d * (double)(sc & 0xF);
+                        double ml = mn * (double)(sc >> 4);
+                        long double sub = 0.0L;
+                        for (int l = 0; l < 16; ++l)
+                            sub += (dl * (long double)((q[l] >> shift) & 3) - ml)
+                                 * (long double)q8[n + j*32 + l];
+                        acc += sub;
+                        sc = b[i].scales[is++];
+                        dl = d * (double)(sc & 0xF);
+                        ml = mn * (double)(sc >> 4);
+                        sub = 0.0L;
+                        for (int l = 0; l < 16; ++l)
+                            sub += (dl * (long double)((q[l+16] >> shift) & 3) - ml)
+                                 * (long double)q8[n + j*32 + 16 + l];
+                        acc += sub;
+                        shift += 2;
+                    }
+                    q += 32;
+                }
+            }
+            break;
+        }
+        case GgmlType::Q3_K: {
+            const auto* b = reinterpret_cast<const block_q3_K*>(rowp);
+            const uint32_t kmask1 = 0x03030303;
+            const uint32_t kmask2 = 0x0f0f0f0f;
+            uint32_t aux[4];
+            const int8_t* scales = (const int8_t*)aux;
+            for (size_t i = 0; i < nb; ++i) {
+                const double d_all = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* q = b[i].qs;
+                const uint8_t* hm = b[i].hmask;
+                uint8_t m = 1;
+                std::memcpy(aux, b[i].scales, 12);
+                uint32_t tmp = aux[2];
+                aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
+                aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
+                aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
+                aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
+                int is = 0;
+                for (int n = 0; n < (int)QK_K; n += 128) {
+                    int shift = 0;
+                    for (int j = 0; j < 4; ++j) {
+                        const double dl = d_all * (double)(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) {
+                            const int v = (int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
+                            acc += dl * (long double)v * (long double)q8[n + j*32 + l];
+                        }
+                        const double dl2 = d_all * (double)(scales[is++] - 32);
+                        for (int l = 0; l < 16; ++l) {
+                            const int v = (int8_t)((q[l+16] >> shift) & 3) - ((hm[l+16] & m) ? 0 : 4);
+                            acc += dl2 * (long double)v * (long double)q8[n + j*32 + 16 + l];
+                        }
+                        shift += 2;
+                        m <<= 1;
+                    }
+                    q += 32;
+                }
+            }
+            break;
+        }
+        case GgmlType::Q4_K: {
+            const auto* b = reinterpret_cast<const block_q4_K*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d    = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const double mn   = (double)fp16_to_fp32(b[i].dmin) * (double)xq8k[i].d;
+                const uint8_t* q  = b[i].qs;
+                const int8_t* q8  = xq8k[i].qs;
+                int is = 0;
+                for (int j = 0; j < (int)(QK_K/64); ++j) {
+                    uint8_t sc, m;
+                    o0_get_scale_min_k4(is + 0, b[i].scales, &sc, &m);
+                    const double d1 = d * (double)sc, m1 = mn * (double)m;
+                    for (int l = 0; l < 32; ++l)
+                        acc += (d1 * (long double)(q[l] & 0xF) - m1) * (long double)q8[j*64 + l];
+                    o0_get_scale_min_k4(is + 1, b[i].scales, &sc, &m);
+                    const double d2 = d * (double)sc, m2 = mn * (double)m;
+                    for (int l = 0; l < 32; ++l)
+                        acc += (d2 * (long double)(q[l] >> 4) - m2) * (long double)q8[j*64 + 32 + l];
+                    q += 32; is += 2;
+                }
+            }
+            break;
+        }
+        case GgmlType::Q5_K: {
+            const auto* b = reinterpret_cast<const block_q5_K*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d    = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const double mn   = (double)fp16_to_fp32(b[i].dmin) * (double)xq8k[i].d;
+                const uint8_t* ql = b[i].qs;
+                const uint8_t* qh = b[i].qh;
+                const int8_t* q8  = xq8k[i].qs;
+                int is = 0;
+                uint8_t u1 = 1, u2 = 2;
+                for (int j = 0; j < (int)(QK_K/64); ++j) {
+                    uint8_t sc, m;
+                    o0_get_scale_min_k4(is + 0, b[i].scales, &sc, &m);
+                    const double d1 = d * (double)sc, m1 = mn * (double)m;
+                    for (int l = 0; l < 32; ++l)
+                        acc += (d1 * (long double)((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1) * (long double)q8[j*64 + l];
+                    o0_get_scale_min_k4(is + 1, b[i].scales, &sc, &m);
+                    const double d2 = d * (double)sc, m2 = mn * (double)m;
+                    for (int l = 0; l < 32; ++l)
+                        acc += (d2 * (long double)((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2) * (long double)q8[j*64 + 32 + l];
+                    ql += 32; is += 2;
+                    u1 <<= 2; u2 <<= 2;
+                }
+            }
+            break;
+        }
+        case GgmlType::Q6_K: {
+            const auto* b = reinterpret_cast<const block_q6_K*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* ql = b[i].ql;
+                const uint8_t* qh = b[i].qh;
+                const int8_t* sc = b[i].scales;
+                for (int n = 0; n < (int)QK_K; n += 128) {
+                    for (int l = 0; l < 32; ++l) {
+                        const int is = l/16;
+                        const int q1 = (int8_t)((ql[l] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
+                        const int q2 = (int8_t)((ql[l+32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                        const int q3 = (int8_t)((ql[l] >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
+                        const int q4 = (int8_t)((ql[l+32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                        acc += d * (long double)sc[is+0] * (long double)q1 * (long double)q8[n + l];
+                        acc += d * (long double)sc[is+2] * (long double)q2 * (long double)q8[n + 32 + l];
+                        acc += d * (long double)sc[is+4] * (long double)q3 * (long double)q8[n + 64 + l];
+                        acc += d * (long double)sc[is+6] * (long double)q4 * (long double)q8[n + 96 + l];
+                    }
+                    ql += 64; qh += 32; sc += 8;
                 }
             }
             break;
