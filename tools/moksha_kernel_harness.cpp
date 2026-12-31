@@ -222,6 +222,19 @@ static void bench_bw(uint32_t threads) {
     std::printf("  threads=%u  read BW=%.2f GB/s  (%.0f MB total, sink=%llu)\n", threads, total / sec / 1e9, total / 1e6, (unsigned long long)sink.load());
 }
 
+static bool check_q8_clamp(const moksha::KernelTable& kt) {
+    std::vector<float> x(256);
+    for (int i=0;i<256;i++) x[i] = (i%2==0) ? -100000.0f : 100000.0f;
+    std::vector<moksha::block_q8_0> q80(8);
+    std::vector<moksha::block_q8_K> q8k(1);
+    kt.quantize_q8_0(x.data(), q80.data(), 256, nullptr);
+    kt.quantize_q8_K(x.data(), q8k.data(), 256, nullptr, nullptr);
+    for (int b=0;b<8;b++) for(int j=0;j<32;j++){ int v=(int)q80[b].qs[j]; if(v < -127 || v > 127){ std::printf("Q8_0 CLAMP FAIL v=%d\n",v); return false; } }
+    for(int j=0;j<256;j++){ int v=(int)q8k[0].qs[j]; if(v < -127 || v > 127){ std::printf("Q8_K CLAMP FAIL v=%d\n",v); return false; } }
+    std::printf("q8_clamp: PASS (no -128 emitted)\n");
+    return true;
+}
+
 int main(int argc, char** argv) {
     uint32_t n_rows = 256;
     uint32_t k = 4096;
@@ -240,6 +253,7 @@ int main(int argc, char** argv) {
     const auto& cpu = moksha::detect_cpu_features();
     const auto& scalar = moksha::get_scalar_kernels();
     const auto& opt = moksha::get_optimal_kernels();
+    if(!check_q8_clamp(opt)) return 1;
     std::printf("CPU: %s\n", cpu.brand);
     std::printf("Kernel: %s\n", opt.backend_name);
 
