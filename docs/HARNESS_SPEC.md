@@ -217,6 +217,16 @@ harness baseline check --in <run_dir> --against <baseline_name> [--threshold-pct
 
 Defaults (normative): `--threads=1` (unless case sets), `--warmup=2`, `--runs=10`, `--cache=warm`, `--out=./harness_runs/<timestamp>_<case_id>/`, `--threshold-pct=5`.
 
+## Feature integration workflow (external or internal)
+
+1. **Map**: flow chart + component map to stage contract (A-E).
+2. **Research queue**: record feature/ref/benefit/risk.
+3. **Harness first**: add case, baseline, candidate; verify correctness + measure perf/bytes/latency.
+4. **Integrate**: wire into engine only after harness/gate pass.
+5. **Expose config**: add CLI flag/env/config with default and scope.
+6. **Docs**: update `docs/USER_GUIDE.md` with “switch does X, default Y, use when Z” + example command.
+7. **Re-measure**: end-to-end before/after; keep fastest correct.
+
 ## Rule
 No component is "done" without: baseline harness + candidate harness + correctness + before/after numbers.
 
