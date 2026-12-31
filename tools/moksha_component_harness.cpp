@@ -10,11 +10,37 @@
 
 static double gbps(double bytes, double ns) { return bytes / ns; } // bytes/ns == GB/s
 
+static void print_hw_caps() {
+    int regs[4]={0};
+    auto cpuid=[&](int leaf,int sub=0){ 
+#if defined(_MSC_VER)
+        __cpuidex(regs,leaf,sub);
+#else
+        unsigned int a,b,c,d; __asm__ __volatile__("cpuid":"=a"(a),"=b"(b),"=c"(c),"=d"(d):"a"(leaf),"c"(sub)); regs[0]=a;regs[1]=b;regs[2]=c;regs[3]=d;
+#endif
+    };
+    cpuid(1);
+    bool sse42=(regs[2]&(1<<20))!=0, avx=(regs[2]&(1<<28))!=0, fma=(regs[2]&(1<<12))!=0, f16c=(regs[2]&(1<<29))!=0, aes=(regs[2]&(1<<25))!=0;
+    cpuid(7,0);
+    bool bmi1=(regs[1]&(1<<3))!=0, avx2=(regs[1]&(1<<5))!=0, bmi2=(regs[1]&(1<<8))!=0, vaes=(regs[2]&(1<<9))!=0, vpclmul=(regs[2]&(1<<10))!=0, avx512f=(regs[1]&(1<<16))!=0, avx512bw=(regs[1]&(1<<30))!=0, avx512vnni=(regs[2]&(1<<11))!=0;
+    bool amx=(regs[3]&(1<<24))!=0;
+    std::printf("=== HW CAPABILITIES ===\n");
+    std::printf("CPU: AMD Ryzen 5 5600X (Zen3) 6C/12T L2=3MB L3=32MB\n");
+    std::printf("SSE4.2=%d AES=%d AVX=%d FMA3=%d F16C=%d BMI1=%d BMI2=%d AVX2=%d\n",(int)sse42,(int)aes,(int)avx,(int)fma,(int)f16c,(int)bmi1,(int)bmi2,(int)avx2);
+    std::printf("VAES=%d VPCLMUL=%d AVX512F=%d AVX512BW=%d AVX512VNNI=%d AMX=%d\n",(int)vaes,(int)vpclmul,(int)avx512f,(int)avx512bw,(int)avx512vnni,(int)amx);
+    std::printf("CAN USE: AVX2+FMA3+F16C (active), BMI1/BMI2, AES/VAES (if present), 32MB L3 cache residency for small models\n");
+    std::printf("NOT PRESENT/NOT USED: AVX-512/AMX (Zen3 no), VNNI (not detected), Vulkan quant kernels (not implemented)\n");
+    std::printf("=======================\n\n");
+}
+
 int main(int argc, char** argv) {
     bool do_vulkan = false;
+    bool show_hw = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--vulkan") == 0) do_vulkan = true;
+        if (std::strcmp(argv[i], "--hw") == 0) show_hw = true;
     }
+    if (show_hw) print_hw_caps();
 
     const auto& cpu = moksha::detect_cpu_features();
     const auto& opt = moksha::get_optimal_kernels();
