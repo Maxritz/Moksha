@@ -147,12 +147,12 @@ Components: `gguf_reader.cpp`, `arch_registry.cpp`, `gguf_writer.cpp`, `bitplane
 - Metrics: parse ms, bytes read, tensors, unsupported reason.
 - Pass: supported models load/plan; unsupported give clear reason.
 
-### 5. Tokenizer/sampler
-Components: `tokenizer.cpp`, `sampler.cpp`, `bpe_train.cpp`, `eval_corpus.cpp`
+### 5. Tokenizer / sampler / decoder
+Components: `tokenizer.cpp` (encode+decode), `sampler.cpp`, `bpe_train.cpp`, `eval_corpus.cpp`
 - JTAG: J-SAMPLE.
-- Test: encode/decode roundtrip, long prompt, special tokens; greedy/topk/topp/temp/minp/repeat penalty; deterministic seed.
-- Metrics: tokens/s, us/token.
-- Pass: deterministic for fixed seed; decode stable.
+- Test: tokenizer encode, tokenizer decode, roundtrip, long prompt, special tokens; sampler greedy/topk/topp/temp/minp/repeat penalty; deterministic seed.
+- Metrics: tokens/s, us/token, bytes/s, allocs.
+- Pass: deterministic for fixed seed; encode/decode roundtrip exact.
 
 ### 6. Kernels (CPU) — per quant
 Components: `ref_scalar.cpp`, `quant_act.cpp`, `iq_quantize.cpp`, `gemv_vnni.cpp`, `gemv_lut_pshufb.cpp`, `attn_avx2.cpp`, `swiglu_fused.cpp`, `dispatch.cpp`
@@ -178,8 +178,8 @@ Components: `kv_cache.cpp`, `kv_fetch.cpp`, `turbo_roto_kv.cpp`, `dual_band.cpp`
 ### 9. MoE / dense FFN
 Components: `moe_exec.cpp`, `expert_index.cpp`, `expert_policy.cpp`, `logical_cache.cpp`, `physical_store.cpp`, `dense_pingpong_store.cpp`, `predictor.cpp`, `embed_stream.h`
 - JTAG: J-FFN, J-TP.
-- Test: routing, expert select, gemm up/down, reduce, cache hit/miss, ping-pong overlap.
-- Metrics: active experts, bytes, us, dispatches, overlap %.
+- Test: router logits, top-k/select, expert load/cache, expert gemm up/down, activation, reduce, shared expert, dense FFN, cache hit/miss, ping-pong overlap.
+- Metrics: active experts, bytes, us, dispatches, overlap %, tokens/s impact.
 
 ### 10. VM/engine
 Components: `engine.cpp`, `binding_spec.cpp`, `bytecode.cpp`, `tensor_accounting.cpp`, `drafter_capture.cpp`, `layer_trace.cpp`
