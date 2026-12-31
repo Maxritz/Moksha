@@ -1,5 +1,6 @@
 #include "include/moksha.h"
 #include "src/core/topology.h"
+#include "src/core/threadpool.h"
 #include "src/kernels/dispatch.h"
 #include "src/kernels/ggml_iq_tables.h"
 #include "src/pal/pal.h"
@@ -717,6 +718,95 @@ int main(int argc, char** argv) {
         }
         double eff=(r.opt_gbs/ceiling_gbs)*100.0; const char* bound = eff>=75.0?"memory":(eff>=25.0?"mixed":"compute");
         std::printf("%-8s %12.2f %12.2f %9.2fx %7.1f%% %-8s %12.6g\n", r.name, r.scalar_gbs, r.opt_gbs, r.speedup, eff, bound, r.max_abs_diff);
+    }
+
+    // ---- PREFILL GEMM probe (engine hot path): gemm_batch_rows at B in
+    // {1,8,32} for F32/Q8_0/Q4_K. Reports GFLOP/s; llama.cpp CPU 12T
+    // reference on this box is ~560 GFLOP/s (measured E2E, pp512).
+    {
+        struct GCase { moksha::GgmlType type; const char* name; };
+        const GCase gcases[] = {{moksha::GgmlType::F32,"F32"},{moksha::GgmlType::Q8_0,"Q8_0"},{moksha::GgmlType::Q4_K,"Q4_K"}};
+        std::printf("\n[PREFILL GEMM gemm_batch_rows] rows=%u k=%u threads=12 (gflop/s; llama CPU ref ~560)\n", n_rows, k);
+        std::printf("%-8s %6s %12s %12s %12s\n", "type", "B", "gflop/s", "GB/s(w)", "us/call");
+        for (const auto& g : gcases) {
+            const size_t rb = moksha::ggml_row_bytes(g.type, k);
+            if (rb == 0) continue;
+            for (uint32_t B : {1u, 8u, 32u}) {
+                std::vector<uint8_t> w((size_t)rb * n_rows);
+                {
+                    std::vector<float> src(k);
+                    uint32_t seed = 777u ^ (uint32_t)g.type;
+                    for (uint32_t row = 0; row < n_rows; ++row) {
+                        for (uint32_t i = 0; i < k; ++i) src[i] = frand(seed) * 2.0f;
+                        moksha::quantize_f32_to_ggml_row(g.type, src.data(), w.data() + (size_t)row * rb, k);
+                    }
+                }
+                std::vector<float> xb((size_t)B * k);
+                { uint32_t seed = 991u; for (size_t i = 0; i < xb.size(); ++i) xb[i] = frand(seed); }
+                const size_t q8k_s = (k % moksha::QK_K == 0) ? (k / moksha::QK_K) : 0;
+                const size_t q80_s = (k % moksha::QK8_0 == 0) ? (k / moksha::QK8_0) : 0;
+                std::vector<moksha::block_q8_K> xq8k((size_t)B * q8k_s);
+                std::vector<moksha::block_q8_0> xq80((size_t)B * q80_s);
+                for (uint32_t b = 0; b < B; ++b) {
+                    if (q8k_s) opt.quantize_q8_K(xb.data() + (size_t)b * k, xq8k.data() + (size_t)b * q8k_s, k, nullptr, nullptr);
+                    if (q80_s) opt.quantize_q8_0(xb.data() + (size_t)b * k, xq80.data() + (size_t)b * q80_s, k, nullptr);
+                }
+                std::vector<float> y((size_t)B * n_rows, 0.0f);
+                // correctness: B=1 batch must equal gemv_rows exactly
+                if (B == 1) {
+                    std::vector<float> yv(n_rows, 0.0f);
+                    opt.gemv_rows(g.type, w.data(), xb.data(), q8k_s ? xq8k.data() : nullptr,
+                                  q80_s ? xq80.data() : nullptr, yv.data(), n_rows, k, 0, false);
+                    gemm_batch_rows(opt, g.type, w.data(), xb.data(), k,
+                                    q8k_s ? xq8k.data() : nullptr, q80_s ? xq80.data() : nullptr,
+                                    y.data(), n_rows, 1, n_rows, k, nullptr);
+                    double d = 0.0;
+                    for (uint32_t i = 0; i < n_rows; ++i) d = std::max(d, (double)std::fabs((double)y[i] - (double)yv[i]));
+                    if (d != 0.0) std::printf("  [WARN] B=1 batch != gemv_rows (max diff %g)\n", d);
+                }
+                // interleaved timing, 6 pairs, report best-of-pairs GFLOP/s
+                const uint32_t inner = (iters >= 12) ? (iters / 6) : 2;
+                double best_gf = 0.0, best_us = 0.0;
+                const double gflop = 2.0 * double(B) * double(n_rows) * double(k) * 1e-9;
+                const double wgb = (double)rb * n_rows / 1e9;
+                // Threaded like the engine's parallel_gemm: ThreadPool +
+                // 64-row tiles over n_rows (the kernel itself is per-tile
+                // single-thread; the ENGINE supplies the parallelism).
+                moksha::ThreadPool pool;
+                if (!pool.init(threads)) {
+                    std::printf("  [FAIL] threadpool init\n");
+                    return 1;
+                }
+                struct TCtx {
+                    const moksha::KernelTable* opt; moksha::GgmlType type;
+                    const uint8_t* w; const float* xb; const moksha::block_q8_K* xq8k;
+                    const moksha::block_q8_0* xq80; float* y; size_t rb, k, B, n_rows, y_stride;
+                } tctx{&opt, g.type, w.data(), xb.data(),
+                       q8k_s ? xq8k.data() : nullptr, q80_s ? xq80.data() : nullptr,
+                       y.data(), (size_t)rb, (size_t)k, (size_t)B, (size_t)n_rows, (size_t)n_rows};
+                auto tfn = [](uint32_t tile, uint32_t, void* raw) noexcept {
+                    auto* c = static_cast<TCtx*>(raw);
+                    const size_t r0 = (size_t)tile * 64u;
+                    if (r0 >= c->n_rows) return;
+                    const size_t nr = (r0 + 64 <= c->n_rows) ? 64 : (c->n_rows - r0);
+                    gemm_batch_rows(*c->opt, c->type, c->w + r0 * c->rb, c->xb, c->k,
+                                    c->xq8k, c->xq80, c->y + r0, c->y_stride, c->B, nr, c->k, nullptr);
+                };
+                for (uint32_t p = 0; p < 6; ++p) {
+                    const uint64_t t0 = moksha::pal::monotonic_ns();
+                    for (uint32_t it = 0; it < inner; ++it)
+                        pool.parallel_for_tiles((uint32_t)((n_rows + 63) / 64), tfn, &tctx);
+                    const uint64_t t1 = moksha::pal::monotonic_ns();
+                    const double us = double(t1 - t0) / 1000.0 / inner;
+                    const double gf = (us > 0) ? gflop / (us * 1e-6) : 0.0;
+                    if (gf > best_gf) { best_gf = gf; best_us = us; }
+                }
+                pool.shutdown();
+                // GB/s = weight bytes moved per second (activation traffic tiny vs W)
+                const double gbs = (best_us > 0) ? wgb / (best_us * 1e-6) : 0.0;
+                std::printf("%-8s %6u %12.2f %12.2f %12.2f\n", g.name, B, best_gf, gbs, best_us);
+            }
+        }
     }
     return 0;
 }
