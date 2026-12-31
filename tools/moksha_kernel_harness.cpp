@@ -70,7 +70,7 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
     std::vector<uint8_t> weights(row_bytes * n_rows);
     for (uint32_t row = 0; row < n_rows; ++row) {
         for (uint32_t i = 0; i < k; ++i) src[i] = frand(seed) * 2.0f;
-        if (tc.type == moksha::GgmlType::IQ2_S || tc.type == moksha::GgmlType::IQ3_XXS || tc.type == moksha::GgmlType::IQ3_S || tc.type == moksha::GgmlType::IQ1_S || tc.type == moksha::GgmlType::IQ1_M) {
+        if (false /* IQ1_M quantized */) {
             uint32_t s2 = seed; for (size_t i = 0; i < row_bytes; ++i) { s2 = s2 * 1664525u + 1013904223u; weights[row*row_bytes+i] = (uint8_t)(s2 >> 24); }
             uint16_t* d = reinterpret_cast<uint16_t*>(weights.data() + (size_t)row * row_bytes); *d = 0x3C00;
         } else {
@@ -118,7 +118,7 @@ static Result bench_one(const TypeCase& tc, const moksha::KernelTable& scalar, c
     for (uint32_t i = 0; i < k; ++i) src[i] = frand(seed) * 2.0f;
 
     std::vector<uint8_t> weights(row_bytes * n_rows);
-    if (tc.type == moksha::GgmlType::IQ2_S || tc.type == moksha::GgmlType::IQ3_XXS || tc.type == moksha::GgmlType::IQ3_S || tc.type == moksha::GgmlType::IQ1_S || tc.type == moksha::GgmlType::IQ1_M) {
+    if (false /* IQ1_M quantized */) {
         // No quantize path yet; fill with deterministic bytes for dequant+gemv bench.
         uint32_t s2 = seed;
         for (size_t i = 0; i < weights.size(); ++i) { s2 = s2 * 1664525u + 1013904223u; weights[i] = (uint8_t)(s2 >> 24); }

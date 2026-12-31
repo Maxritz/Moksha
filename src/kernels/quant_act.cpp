@@ -938,6 +938,26 @@ void quantize_f32_to_ggml_row(GgmlType dst_type, const float* src, void* dst, si
             quantize_row_iq2_xs_ref(src, dst, k);
             return;
         }
+        case GgmlType::IQ2_S: {
+            quantize_row_iq2_s_ref(src, dst, k);
+            return;
+        }
+        case GgmlType::IQ3_XXS: {
+            quantize_row_iq3_xxs_ref(src, dst, k);
+            return;
+        }
+        case GgmlType::IQ1_S: {
+            quantize_row_iq1_s_ref(src, dst, k);
+            return;
+        }
+        case GgmlType::IQ1_M: {
+            quantize_row_iq1_m_ref(src, dst, k);
+            return;
+        }
+        case GgmlType::IQ3_S: {
+            quantize_row_iq3_s_ref(src, dst, k);
+            return;
+        }
         default:
             MOKSHA_ASSERT(false, "Unsupported GgmlType in quantize_f32_to_ggml_row");
     }

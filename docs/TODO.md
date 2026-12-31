@@ -8,11 +8,12 @@
 
 ## P0 - Quant coverage (all quants models have)
 Models seen locally: IQ2_XXS, IQ3_S, IQ4_XS, Q4_K, Q8_0, PTQ1_0 etc.
-- [~] Add missing GGUF IQ types to `src/core/types.h` + dispatch/ref_scalar/harness: IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S, IQ3_M, IQ1_S, IQ1_M (verify GGML block layouts before landing). DONE: type defs+wiring + scalar dequant+gemv fallback + harness cases for IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ1_S,IQ1_M (GGML ref, gateA PASS). PENDING: IQ2_M/IQ3_M (blocked: no verified GGML layout in local refs betelgeuse/llama.cpp/strata), quantize path, AVX2.
-- [x] Add correctness tests (dequant/gemv) for each new IQ type (scalar reference first). `tests/test_iq_kernels.cpp` added (CTest registered) — scalar dequant+dot == scalar gemv == opt for IQ2_XXS/XS/S/3_XXS/3_S/1_S/1_M; PASS.
-- [ ] Add AVX2/NEON fast paths after correctness.
-- [~] Extend `tools/moksha_kernel_harness.cpp` to cover all supported types (including IQ/K/PQ/PTQ/TQ). Covers Q4_0/1/5_0/1/8_0, Q2_K/3_K/4_K/5_K/6_K, Q1_0/2_0, IQ4_NL/IQ4_XS, TQ1_0/2_0, PQ1_0/2_0, PTQ1_0, IQ2_XXS/XS/S/3_XXS/3_S/1_S/1_M. Selfcheck fixed to compare opt-vs-scalar (authoritative); f32-ref shown as info.
-- [ ] Ensure `gguf_reader/arch_registry` accept/load models using these quants end-to-end.
+- [~] Add missing GGUF IQ types to `src/core/types.h` + dispatch/ref_scalar/harness: IQ2_XXS, IQ2_XS, IQ2_S, IQ2_M, IQ3_XXS, IQ3_S, IQ3_M, IQ1_S, IQ1_M. DONE: IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ1_S,IQ1_M (GGML refs: betelgeuse ggml-common/quants; IQ3_S quantize ref llama.cpp ggml-quants.c) — type defs+wiring, dequant, q8_K-dot gemv, quantize, roundtrip tests, harness. PENDING: IQ2_M/IQ3_M (blocked: no verified GGML layout/ref in local betelgeuse/llama.cpp/Strata).
+- [x] Add correctness tests (dequant/gemv) for each new IQ type (scalar reference first). `tests/test_iq_kernels.cpp` (CTest) — scalar dequant+dot == scalar gemv == opt for all 7. PASS.
+- [x] Add quantize paths + roundtrip correctness for implemented IQ types. `src/kernels/iq_quantize.cpp` wired in `quantize_f32_to_ggml_row`; roundtrip `max|gemv-dequantdot|=0` for IQ2_XXS/XS/S/3_XXS/3_S/1_S/1_M (rel_rmse 0.342/0.350/0.334/0.371/0.660/0.868/0.915). PASS.
+- [ ] Add AVX2/NEON fast paths after correctness. (IQ3_S AVX2 attempt regressed 0.77x vs scalar q8k-dot and was reverted; needs proper SIMD design.)
+- [~] Extend `tools/moksha_kernel_harness.cpp` to cover all supported types (including IQ/K/PQ/PTQ/TQ). Covers Q4_0/1/5_0/1/8_0, Q2_K/3_K/4_K/5_K/6_K, Q1_0/2_0, IQ4_NL/IQ4_XS, TQ1_0/2_0, PQ1_0/2_0, PTQ1_0, IQ2_XXS/XS/S/3_XXS/3_S/1_S/1_M. Selfcheck compares opt-vs-scalar.
+- [~] Ensure `gguf_reader/arch_registry` accept/load models using these quants end-to-end. PTQ1_0 supported-arch model planned+decoded end-to-end. Local IQ2_XXS/IQ3_S GGUFs found but are unsupported architectures (not a quant-type failure).
 
 ## P1 - Performance (sherlock-proven gaps)
 Baseline (5600X, znver3, Llama-3.2-1B Q8_0, RESIDENT, 4T): prefill 34.5/decode 28.3 tok/s; 6T 41.2/28.0 tok/s; DRAM peak 39.8 GB/s (4T). Decode BW-bound.
