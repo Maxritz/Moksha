@@ -1,6 +1,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include "src/kernels/dispatch.h"
+#include "src/kernels/ggml_iq_tables.h"
 #include <immintrin.h>
 
 namespace moksha {
@@ -207,6 +208,60 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
         w_base += r * row_bytes;
         y_out  += r;
         n_rows -= r;
+    }
+
+    // ------------------------------------------------------------------------
+    // 4-Row IQ2_XXS (shared x_q8k decode amortized across 4 weight rows)
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ2_XXS && n_rows >= 4 && x_q8k) {
+        const size_t nb = k / QK_K;
+        size_t r = 0;
+        for (; r + 4 <= n_rows; r += 4) {
+            const auto* b0 = reinterpret_cast<const block_iq2_xxs*>(w_base + (r+0)*row_bytes);
+            const auto* b1 = reinterpret_cast<const block_iq2_xxs*>(w_base + (r+1)*row_bytes);
+            const auto* b2 = reinterpret_cast<const block_iq2_xxs*>(w_base + (r+2)*row_bytes);
+            const auto* b3 = reinterpret_cast<const block_iq2_xxs*>(w_base + (r+3)*row_bytes);
+            double s0=0.0,s1=0.0,s2=0.0,s3=0.0;
+            for (size_t i = 0; i < nb; ++i) {
+                const block_q8_K* yb = &x_q8k[i];
+                const float d0 = fp16_to_fp32(b0[i].d) * yb->d;
+                const float d1 = fp16_to_fp32(b1[i].d) * yb->d;
+                const float d2 = fp16_to_fp32(b2[i].d) * yb->d;
+                const float d3 = fp16_to_fp32(b3[i].d) * yb->d;
+                const int8_t* q8 = yb->qs;
+                int32_t bs0=0,bs1=0,bs2=0,bs3=0;
+                const uint16_t* q20 = reinterpret_cast<const uint16_t*>(b0[i].qs);
+                const uint16_t* q21 = reinterpret_cast<const uint16_t*>(b1[i].qs);
+                const uint16_t* q22 = reinterpret_cast<const uint16_t*>(b2[i].qs);
+                const uint16_t* q23 = reinterpret_cast<const uint16_t*>(b3[i].qs);
+                for (int ib32 = 0; ib32 < 8; ++ib32) {
+                    uint32_t a0[2],a1[2],a2[2],a3[2];
+                    std::memcpy(a0,q20+4*ib32,8); std::memcpy(a1,q21+4*ib32,8); std::memcpy(a2,q22+4*ib32,8); std::memcpy(a3,q23+4*ib32,8);
+                    const uint32_t ls0=2u*(a0[1]>>28)+1u, ls1=2u*(a1[1]>>28)+1u, ls2=2u*(a2[1]>>28)+1u, ls3=2u*(a3[1]>>28)+1u;
+                    const uint8_t* x0=(const uint8_t*)a0; const uint8_t* x1=(const uint8_t*)a1; const uint8_t* x2=(const uint8_t*)a2; const uint8_t* x3=(const uint8_t*)a3;
+                    int32_t su0=0,su1=0,su2=0,su3=0;
+                    for (int l=0;l<4;l++){
+                        const uint8_t* g0=(const uint8_t*)(iq2xxs_grid+x0[l]); const uint8_t sg0=ksigns_iq2xs[(a0[1]>>(7*l))&127];
+                        const uint8_t* g1=(const uint8_t*)(iq2xxs_grid+x1[l]); const uint8_t sg1=ksigns_iq2xs[(a1[1]>>(7*l))&127];
+                        const uint8_t* g2=(const uint8_t*)(iq2xxs_grid+x2[l]); const uint8_t sg2=ksigns_iq2xs[(a2[1]>>(7*l))&127];
+                        const uint8_t* g3=(const uint8_t*)(iq2xxs_grid+x3[l]); const uint8_t sg3=ksigns_iq2xs[(a3[1]>>(7*l))&127];
+                        for(int j=0;j<8;j++){
+                            int qv=(int)q8[l*8+j];
+                            su0 += (int)g0[j]*qv*((sg0&kmask_iq2xs[j])?-1:1);
+                            su1 += (int)g1[j]*qv*((sg1&kmask_iq2xs[j])?-1:1);
+                            su2 += (int)g2[j]*qv*((sg2&kmask_iq2xs[j])?-1:1);
+                            su3 += (int)g3[j]*qv*((sg3&kmask_iq2xs[j])?-1:1);
+                        }
+                    }
+                    bs0 += su0*(int32_t)ls0; bs1 += su1*(int32_t)ls1; bs2 += su2*(int32_t)ls2; bs3 += su3*(int32_t)ls3;
+                    q8 += 32;
+                }
+                s0 += (double)d0*(double)bs0; s1 += (double)d1*(double)bs1; s2 += (double)d2*(double)bs2; s3 += (double)d3*(double)bs3;
+            }
+            y_out[r+0]=(float)(0.125*s0); y_out[r+1]=(float)(0.125*s1); y_out[r+2]=(float)(0.125*s2); y_out[r+3]=(float)(0.125*s3);
+        }
+        if (r == n_rows) return;
+        w_base += r * row_bytes; y_out += r; n_rows -= r;
     }
 
     // ------------------------------------------------------------------------
