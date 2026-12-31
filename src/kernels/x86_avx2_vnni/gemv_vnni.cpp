@@ -35,6 +35,22 @@ MOKSHA_TARGET_AVX2 inline int32_t hsum256_epi32(__m256i v) noexcept {
     return _mm_cvtsi128_si32(s);
 }
 
+// Broadcast byte i of a 16-byte scale vector into every byte of a 128-bit lane.
+// Used to expand IQ2_XS per-32 sub-block scales before cvtepi8_epi16.
+MOKSHA_TARGET_AVX2 inline __m128i scale_shuffle_epi8(int i) noexcept {
+    static const uint8_t k_shuffle[128] = {
+         0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+         2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+         4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+         6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+         8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+        10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
+        12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13,
+        14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15
+    };
+    return _mm_loadu_si128((const __m128i*)k_shuffle + i);
+}
+
 MOKSHA_FORCE_INLINE void unpack_k4_sc_min(int j, const uint8_t* q, uint8_t* d, uint8_t* m) noexcept {
     if (j < 4) {
         *d = q[j] & 63;
@@ -244,6 +260,119 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
                 sumf += (double)d * (double)hsum256_epi32(sum12);
             }
             y_out[r] = (float)(0.25 * sumf);
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // IQ2_XS: true AVX2 q8_K dot (from scratch, replaces the scalar-decode
+    // fallback). Grid indices come from the 9 low bits of each uint16 code;
+    // the 7-bit sign code is expanded to 8 sign bits with the popcount-trick
+    // parity helper (bit_helper + srli16/xor/shuffle), then applied to q8
+    // with sign_epi8 (cmpeq yields 0x00/0xff, so "or 1" keeps positives at
+    // +1). Dot via maddubs->madd with 2*ls+1 scales broadcast per 32-lane
+    // sub-block. Integer part is exact; block results accumulate in double.
+    // Requires k % QK_K == 0 and x_q8k; block-exact-zero skipping is not
+    // applied, matching ref_scalar for IQ types.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ2_XS && x_q8k && (k % QK_K) == 0) {
+        static const char k_bss1[32] = {
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,
+            0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04, 0x06,0x06,0x06,0x06,0x06,0x06,0x06,0x06 };
+        static const char k_bss2[32] = {
+            0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08, 0x0a,0x0a,0x0a,0x0a,0x0a,0x0a,0x0a,0x0a,
+            0x0c,0x0c,0x0c,0x0c,0x0c,0x0c,0x0c,0x0c, 0x0e,0x0e,0x0e,0x0e,0x0e,0x0e,0x0e,0x0e };
+        static const uint8_t k_bsm[32] = {
+            0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,
+            0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80 };
+        static const uint8_t k_kbh[32] = {
+            0x00,0x80,0x80,0x00,0x80,0x00,0x00,0x80, 0x80,0x00,0x00,0x80,0x00,0x80,0x80,0x00,
+            0x00,0x80,0x80,0x00,0x80,0x00,0x00,0x80, 0x80,0x00,0x00,0x80,0x00,0x80,0x80,0x00 };
+        const __m256i bit_selector_mask    = _mm256_loadu_si256((const __m256i*)k_bsm);
+        const __m256i block_sign_shuffle_1 = _mm256_loadu_si256((const __m256i*)k_bss1);
+        const __m256i block_sign_shuffle_2 = _mm256_loadu_si256((const __m256i*)k_bss2);
+        const __m256i bit_helper           = _mm256_loadu_si256((const __m256i*)k_kbh);
+        const __m256i mone = _mm256_set1_epi8(1);
+        const __m256i m511 = _mm256_set1_epi16(511);
+        const __m128i m4 = _mm_set1_epi8(0xf);
+        const __m128i m1 = _mm_set1_epi8(1);
+
+        const size_t nb = k / QK_K;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq2_xs*>(w_base + r * row_bytes);
+            double sumf = 0.0;
+            for (size_t i = 0; i < nb; ++i) {
+                const float d = fp16_to_fp32(b[i].d) * x_q8k[i].d;
+                const uint16_t* q2 = b[i].qs;
+                const int8_t*  q8  = x_q8k[i].qs;
+                uint64_t aux64;
+                std::memcpy(&aux64, b[i].scales, 8);
+                __m128i stmp = _mm_set1_epi64x((long long)aux64);
+                stmp = _mm_unpacklo_epi8(_mm_and_si128(stmp, m4), _mm_and_si128(_mm_srli_epi16(stmp, 4), m4));
+                const __m128i scales = _mm_add_epi8(_mm_slli_epi16(stmp, 1), m1);
+
+                __m256i sumi1 = _mm256_setzero_si256();
+                __m256i sumi2 = _mm256_setzero_si256();
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 4) {
+                    const __m256i q2_data = _mm256_loadu_si256((const __m256i*)q2); q2 += 16;
+                    const __m256i aux_gindex = _mm256_and_si256(q2_data, m511);
+                    const uint16_t* gindex = (const uint16_t*)&aux_gindex;
+                    const __m256i partial_sign_bits        = _mm256_srli_epi16(q2_data, 9);
+                    const __m256i partial_sign_bits_upper  = _mm256_srli_epi16(q2_data, 13);
+                    const __m256i partial_sign_bits_for_counting = _mm256_xor_si256(partial_sign_bits, partial_sign_bits_upper);
+                    const __m256i odd_bits = _mm256_shuffle_epi8(bit_helper, partial_sign_bits_for_counting);
+                    const __m256i full_sign_bits = _mm256_or_si256(partial_sign_bits, odd_bits);
+
+                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    const __m256i q8_3 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    const __m256i q8_4 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+
+                    const __m256i q2_1 = _mm256_set_epi64x((long long)iq2xs_grid[gindex[3]], (long long)iq2xs_grid[gindex[2]], (long long)iq2xs_grid[gindex[1]], (long long)iq2xs_grid[gindex[0]]);
+                    const __m256i q2_2 = _mm256_set_epi64x((long long)iq2xs_grid[gindex[7]], (long long)iq2xs_grid[gindex[6]], (long long)iq2xs_grid[gindex[5]], (long long)iq2xs_grid[gindex[4]]);
+                    const __m256i q2_3 = _mm256_set_epi64x((long long)iq2xs_grid[gindex[11]], (long long)iq2xs_grid[gindex[10]], (long long)iq2xs_grid[gindex[9]], (long long)iq2xs_grid[gindex[8]]);
+                    const __m256i q2_4 = _mm256_set_epi64x((long long)iq2xs_grid[gindex[15]], (long long)iq2xs_grid[gindex[14]], (long long)iq2xs_grid[gindex[13]], (long long)iq2xs_grid[gindex[12]]);
+
+                    const __m128i full_signs_l = _mm256_castsi256_si128(full_sign_bits);
+                    const __m128i full_signs_h = _mm256_extractf128_si256(full_sign_bits, 1);
+                    const __m256i full_signs_1 = _mm256_set_m128i(full_signs_l, full_signs_l);
+                    const __m256i full_signs_2 = _mm256_set_m128i(full_signs_h, full_signs_h);
+
+                    __m256i signs;
+                    signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_1);
+                    signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                    const __m256i q8s_1 = _mm256_sign_epi8(q8_1, _mm256_or_si256(signs, mone));
+                    signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_2);
+                    signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                    const __m256i q8s_2 = _mm256_sign_epi8(q8_2, _mm256_or_si256(signs, mone));
+                    signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_1);
+                    signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                    const __m256i q8s_3 = _mm256_sign_epi8(q8_3, _mm256_or_si256(signs, mone));
+                    signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_2);
+                    signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                    const __m256i q8s_4 = _mm256_sign_epi8(q8_4, _mm256_or_si256(signs, mone));
+
+                    const __m256i dot1 = _mm256_maddubs_epi16(q2_1, q8s_1);
+                    const __m256i dot2 = _mm256_maddubs_epi16(q2_2, q8s_2);
+                    const __m256i dot3 = _mm256_maddubs_epi16(q2_3, q8s_3);
+                    const __m256i dot4 = _mm256_maddubs_epi16(q2_4, q8s_4);
+
+                    const __m256i sc1 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, scale_shuffle_epi8(ib32+0)));
+                    const __m256i sc2 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, scale_shuffle_epi8(ib32+1)));
+                    const __m256i sc3 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, scale_shuffle_epi8(ib32+2)));
+                    const __m256i sc4 = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, scale_shuffle_epi8(ib32+3)));
+
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, sc1));
+                    sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, sc2));
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot3, sc3));
+                    sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot4, sc4));
+                }
+                const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                // Factor 0.125: (2s+1)*0.125 == dequant (0.5+s)*0.25, matching
+                // GGML vec_dot_iq2_xs_q8_K and ref_scalar.
+                sumf += 0.125 * (double)d * (double)hsum256_epi32(sum12);
+            }
+            y_out[r] = (float)sumf;
         }
         return;
     }
