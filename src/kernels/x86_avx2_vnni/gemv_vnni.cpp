@@ -696,11 +696,23 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
                 int32_t msum0 = 0, msum1 = 0, msum2 = 0, msum3 = 0;
 
                 // 2-chunk unrolled: load 8 weight chunks (4 rows x 2 chunks) before
-                // processing any. Scale/min unpacked once per row per block (not per chunk).
-                uint8_t scs[4][8], mns[4][8];
+                // processing any. Scale/min decoded once per row per block with the
+                // GGML vector utmp decode (replaces 8 scalar unpacks per row).
+                uint16_t scs[4][8], mns[4][8];
                 const block_q4_K* wbs[4] = {wb0, wb1, wb2, wb3};
-                for (int row = 0; row < 4; ++row)
-                    for (int j = 0; j < 8; ++j) unpack_k4_sc_min(j, wbs[row][b].scales, &scs[row][j], &mns[row][j]);
+                for (int row = 0; row < 4; ++row) {
+                    uint32_t utmp[4];
+                    std::memcpy(utmp, wbs[row][b].scales, 12);
+                    utmp[3] = ((utmp[2] >> 4) & 0x0f0f0f0fu) | (((utmp[1] >> 6) & 0x03030303u) << 4);
+                    const uint32_t uaux = utmp[1] & 0x3f3f3f3fu;
+                    utmp[1] = (utmp[2] & 0x0f0f0f0fu) | (((utmp[0] >> 6) & 0x03030303u) << 4);
+                    utmp[2] = uaux;
+                    utmp[0] &= 0x3f3f3f3fu;
+                    const __m256i mins_and_scales = _mm256_cvtepu8_epi16(
+                        _mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));
+                    _mm_storeu_si128((__m128i*)scs[row], _mm256_castsi256_si128(mins_and_scales));
+                    _mm_storeu_si128((__m128i*)mns[row], _mm256_extracti128_si256(mins_and_scales, 1));
+                }
 
                 for (int chunk = 0; chunk < 4; chunk += 2) {
                     const __m256i x0a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64));
