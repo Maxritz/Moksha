@@ -764,6 +764,30 @@ int main(int argc, char** argv) {
                     for (uint32_t i = 0; i < n_rows; ++i) d = std::max(d, (double)std::fabs((double)y[i] - (double)yv[i]));
                     if (d != 0.0) std::printf("  [WARN] B=1 batch != gemv_rows (max diff %g)\n", d);
                 }
+                // correctness: every token row of a B=8 batch must equal that
+                // token's own B=1 gemv_rows result (per-token accumulation is
+                // independent, so the batch kernels must be bit-exact here).
+                // B=1 routes to gemv_rows in gemm_batch_rows, so compare the
+                // BATCH branch directly: run at B=8 and check all 8 rows.
+                if (B == 8) {
+                    gemm_batch_rows(opt, g.type, w.data(), xb.data(), k,
+                                    q8k_s ? xq8k.data() : nullptr, q80_s ? xq80.data() : nullptr,
+                                    y.data(), n_rows, B, n_rows, k, nullptr);
+                    double dmax = 0.0;
+                    std::vector<float> yv(n_rows, 0.0f);
+                    for (uint32_t t = 0; t < B; ++t) {
+                        opt.gemv_rows(g.type, w.data(), xb.data() + (size_t)t * k,
+                                      q8k_s ? xq8k.data() + (size_t)t * q8k_s : nullptr,
+                                      q80_s ? xq80.data() + (size_t)t * q80_s : nullptr,
+                                      yv.data(), n_rows, k, 0, false);
+                        double d = 0.0;
+                        for (uint32_t i = 0; i < n_rows; ++i)
+                            d = std::max(d, (double)std::fabs((double)y[(size_t)t * n_rows + i] - (double)yv[i]));
+                        dmax = std::max(dmax, d);
+                    }
+                    if (dmax != 0.0) std::printf("  [WARN] B=8 batch rows != per-token gemv (max diff %g)\n", dmax);
+                    else std::printf("  [OK] B=8 batch rows bit-identical to per-token gemv\n");
+                }
                 // interleaved timing, 6 pairs, report best-of-pairs GFLOP/s
                 const uint32_t inner = (iters >= 12) ? (iters / 6) : 2;
                 double best_gf = 0.0, best_us = 0.0;

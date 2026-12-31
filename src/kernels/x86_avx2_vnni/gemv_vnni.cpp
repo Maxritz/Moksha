@@ -4,6 +4,7 @@
 #include "src/kernels/ggml_iq_tables.h"
 #include <immintrin.h>
 #include <cstring>
+#include <cstdlib> // getenv: MOKSHA_NO_Q6K_BATCH A/B gate
 
 namespace moksha {
 
@@ -1739,8 +1740,8 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                             sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls[2*pair+0])));
                             sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls[2*pair+1])));
                         }
-                        acc[t] += (double)fp16_to_fp32(b[i].d) * (double)xb.d *
-                                  (double)hsum256_epi32(_mm256_add_epi32(sumi1, sumi2));
+                        const float dblk = fp16_to_fp32(b[i].d) * xb.d; // float first, as the GEMV kernel's `d` (line ~178)
+                        acc[t] += (double)dblk * (double)hsum256_epi32(_mm256_add_epi32(sumi1, sumi2));
                     }
                 }
                 for (size_t t = 0; t < tc; ++t) y_batch[(t0 + t) * y_stride + r] = (float)acc[t];
@@ -1750,312 +1751,185 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     }
 
     // ------------------------------------------------------------------------
-    // Q5_K batch GEMM (prefill path; ffn_down in IQ3_M/Q4_K_M mixtures).
-    // Decodes each (row, superblock) ONCE - low nibbles, high bits, scales,
-    // mins - and reuses the decoded vectors across all batch_m tokens'
-    // q8_K activations, where the GEMV path redoes the decode per token.
-    // Accumulation matches the AVX2 Q5_K GEMV kernel's arithmetic order:
-    // per-token fp32 accumulator over blocks via
-    //   acc = fmadd(d*xb.d, cvtepi32_ps(sumi), acc),
-    // summs scalar, final hsum(acc)+summs. The 4-token group keeps one
-    // accumulator per token (acc0..acc3) and touches each token's blocks in
-    // the same block order the GEMV kernel would, so every token's fp32 add
-    // sequence is identical to a B=1 run.
-    // B=1 routes to kt.gemv_rows in gemm_batch_rows, so the B=1-vs-gemv
-    // probe stays meaningful.
+    // Q5_K batch GEMM (prefill path; attn_v/ffn_down in K-quant mixtures).
+    // Structure (measured): SUPERBLOCK-OUTER / token-inner - the (row,
+    // superblock) weight plane is decoded exactly once (high bits folded
+    // into nibbles -> 8 unsigned 5-bit vectors + scales/mins) and reused
+    // across ALL batch tokens; per-token fp32 accumulators (acc/summs
+    // arrays) live across the superblock loop, so each token's fp32 add
+    // sequence is block-ordered and bit-identical to the B=1 GEMV kernel.
+    // HISTORY: v1 accumulated acc0..3 OUTSIDE the token-group loop ->
+    // tokens 0..3 double-summed, tokens 4+ never written (caught by the
+    // harness B=8 batch-vs-gemv probe, max diff 328); v2 fixed correctness
+    // with group-local accumulators but re-decoded weights per 4-token
+    // group (8x decode traffic at B=32). v3 = v2's per-token isolation
+    // with v1-style decode-once.
+    // GEMV sign contract: dmin enters NEGATIVELY.
     // ------------------------------------------------------------------------
     if (w_type == GgmlType::Q5_K && x_q8k_batch != nullptr) {
         const size_t nb       = k / 256;
         const __m256i low_mask = _mm256_set1_epi8(0x0F);
         const __m256i bit16   = _mm256_set1_epi8(16);
         const __m256i zero8   = _mm256_setzero_si256();
+        constexpr size_t kTokChunk = 64;
 
         for (size_t r = 0; r < n_rows; ++r) {
             const auto* wb = reinterpret_cast<const block_q5_K*>(w_base + r * row_bytes);
-            __m256 acc0 = _mm256_setzero_ps();
-            __m256 acc1 = _mm256_setzero_ps();
-            __m256 acc2 = _mm256_setzero_ps();
-            __m256 acc3 = _mm256_setzero_ps();
-            float summs0 = 0.0f, summs1 = 0.0f, summs2 = 0.0f, summs3 = 0.0f;
-
-            for (size_t sb = 0; sb < nb; ++sb) {
-                if (sb + 2 < nb) {
-                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 1].qs), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 2].qs), _MM_HINT_T0);
-                }
-                const float d    = fp16_to_fp32(wb[sb].d);
-                const float dmin = fp16_to_fp32(wb[sb].dmin);
-                if (d == 0.0f && dmin == 0.0f) continue;
-
-                // Decode the (row, superblock) weight plane ONCE: high bits
-                // folded into the nibbles -> 8 unsigned 5-bit [0..31] vectors.
-                const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[sb].qh));
-                __m256i wu[8];
-                for (int chunk = 0; chunk < 4; ++chunk) {
-                    const __m256i qp    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[sb].qs + chunk * 32));
-                    const __m256i mask0 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk + 0)));
-                    const __m256i mask1 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk + 1)));
-                    const __m256i h0 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, mask0), zero8), bit16);
-                    const __m256i h1 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, mask1), zero8), bit16);
-                    wu[2 * chunk + 0] = _mm256_or_si256(_mm256_and_si256(qp, low_mask), h0);
-                    wu[2 * chunk + 1] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qp, 4), low_mask), h1);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                alignas(32) __m256 acc[kTokChunk];
+                float summs[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) {
+                    acc[t]   = _mm256_setzero_ps();
+                    summs[t] = 0.0f;
                 }
 
-                uint8_t sc[8], mn[8];
-                for (int chunk = 0; chunk < 4; ++chunk) {
-                    unpack_k4_sc_min(2 * chunk + 0, wb[sb].scales, &sc[2 * chunk + 0], &mn[2 * chunk + 0]);
-                    unpack_k4_sc_min(2 * chunk + 1, wb[sb].scales, &sc[2 * chunk + 1], &mn[2 * chunk + 1]);
-                }
-
-                size_t t = 0;
-                for (; t + 4 <= batch_m; t += 4) {
-                    if (sb < 64 && zero_masks) {
-                        const uint64_t all_z = zero_masks[t + 0] & zero_masks[t + 1] &
-                                               zero_masks[t + 2] & zero_masks[t + 3];
-                        if ((all_z >> sb) & 1ULL) continue;
+                for (size_t sb = 0; sb < nb; ++sb) {
+                    if (sb + 2 < nb) {
+                        _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 1].qs), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 2].qs), _MM_HINT_T0);
                     }
-                    const block_q8_K& xb0 = x_q8k_batch[(t + 0) * q8k_stride + sb];
-                    const block_q8_K& xb1 = x_q8k_batch[(t + 1) * q8k_stride + sb];
-                    const block_q8_K& xb2 = x_q8k_batch[(t + 2) * q8k_stride + sb];
-                    const block_q8_K& xb3 = x_q8k_batch[(t + 3) * q8k_stride + sb];
+                    const float d    = fp16_to_fp32(wb[sb].d);
+                    const float dmin = fp16_to_fp32(wb[sb].dmin);
+                    if (d == 0.0f && dmin == 0.0f) continue;
 
-                    __m256i sumi0 = _mm256_setzero_si256();
-                    __m256i sumi1 = _mm256_setzero_si256();
-                    __m256i sumi2 = _mm256_setzero_si256();
-                    __m256i sumi3 = _mm256_setzero_si256();
-                    int32_t ms0 = 0, ms1 = 0, ms2 = 0, ms3 = 0;
-                    for (int sub = 0; sub < 8; ++sub) {
-                        const __m256i sv = _mm256_set1_epi16(sc[sub]);
-                        sumi0 = _mm256_add_epi32(sumi0, _mm256_madd_epi16(_mm256_maddubs_epi16(wu[sub], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb0.qs + sub * 32))), sv));
-                        sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(_mm256_maddubs_epi16(wu[sub], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb1.qs + sub * 32))), sv));
-                        sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(_mm256_maddubs_epi16(wu[sub], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb2.qs + sub * 32))), sv));
-                        sumi3 = _mm256_add_epi32(sumi3, _mm256_madd_epi16(_mm256_maddubs_epi16(wu[sub], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb3.qs + sub * 32))), sv));
-                        ms0 += (int32_t)mn[sub] * (xb0.bsums[2 * sub + 0] + xb0.bsums[2 * sub + 1]);
-                        ms1 += (int32_t)mn[sub] * (xb1.bsums[2 * sub + 0] + xb1.bsums[2 * sub + 1]);
-                        ms2 += (int32_t)mn[sub] * (xb2.bsums[2 * sub + 0] + xb2.bsums[2 * sub + 1]);
-                        ms3 += (int32_t)mn[sub] * (xb3.bsums[2 * sub + 0] + xb3.bsums[2 * sub + 1]);
+                    // Decode the (row, superblock) weight plane ONCE for the
+                    // whole token chunk: high bits folded into the nibbles
+                    // -> 8 unsigned 5-bit [0..31] vectors.
+                    const __m256i qh = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[sb].qh));
+                    __m256i wu[8];
+                    for (int chunk = 0; chunk < 4; ++chunk) {
+                        const __m256i qp    = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[sb].qs + chunk * 32));
+                        const __m256i mask0 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk + 0)));
+                        const __m256i mask1 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk + 1)));
+                        const __m256i h0 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, mask0), zero8), bit16);
+                        const __m256i h1 = _mm256_andnot_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qh, mask1), zero8), bit16);
+                        wu[2 * chunk + 0] = _mm256_or_si256(_mm256_and_si256(qp, low_mask), h0);
+                        wu[2 * chunk + 1] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qp, 4), low_mask), h1);
                     }
-                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d * xb0.d), _mm256_cvtepi32_ps(sumi0), acc0);
-                    acc1 = _mm256_fmadd_ps(_mm256_set1_ps(d * xb1.d), _mm256_cvtepi32_ps(sumi1), acc1);
-                    acc2 = _mm256_fmadd_ps(_mm256_set1_ps(d * xb2.d), _mm256_cvtepi32_ps(sumi2), acc2);
-                    acc3 = _mm256_fmadd_ps(_mm256_set1_ps(d * xb3.d), _mm256_cvtepi32_ps(sumi3), acc3);
-                    summs0 += dmin * xb0.d * (float)ms0;
-                    summs1 += dmin * xb1.d * (float)ms1;
-                    summs2 += dmin * xb2.d * (float)ms2;
-                    summs3 += dmin * xb3.d * (float)ms3;
+
+                    uint8_t sc[8], mn[8];
+                    for (int chunk = 0; chunk < 4; ++chunk) {
+                        unpack_k4_sc_min(2 * chunk + 0, wb[sb].scales, &sc[2 * chunk + 0], &mn[2 * chunk + 0]);
+                        unpack_k4_sc_min(2 * chunk + 1, wb[sb].scales, &sc[2 * chunk + 1], &mn[2 * chunk + 1]);
+                    }
+
+                    for (size_t t = 0; t < tc; ++t) {
+                        if (sb < 64 && zero_masks && ((zero_masks[t0 + t] >> sb) & 1ULL)) continue;
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + sb];
+                        __m256i sumi = _mm256_setzero_si256();
+                        int32_t ms = 0;
+                        for (int sub = 0; sub < 8; ++sub) {
+                            const __m256i sv = _mm256_set1_epi16(sc[sub]);
+                            sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(wu[sub], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + sub * 32))), sv));
+                            ms += (int32_t)mn[sub] * (xb.bsums[2 * sub + 0] + xb.bsums[2 * sub + 1]);
+                        }
+                        acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d * xb.d), _mm256_cvtepi32_ps(sumi), acc[t]);
+                        summs[t] -= dmin * xb.d * (float)ms;
+                    }
                 }
 
-                for (; t < batch_m; ++t) {
-                    if (sb < 64 && zero_masks && ((zero_masks[t] >> sb) & 1ULL)) continue;
-                    const block_q8_K& xb = x_q8k_batch[t * q8k_stride + sb];
-                    __m256i sumi = _mm256_setzero_si256();
-                    int32_t ms0 = 0;
-                    for (int sub = 0; sub < 8; ++sub) {
-                        const __m256i sv = _mm256_set1_epi16(sc[sub]);
-                        sumi = _mm256_add_epi32(sumi, _mm256_madd_epi16(_mm256_maddubs_epi16(wu[sub], _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + sub * 32))), sv));
-                        ms0 += (int32_t)mn[sub] * (xb.bsums[2 * sub + 0] + xb.bsums[2 * sub + 1]);
-                    }
-                    acc0 = _mm256_fmadd_ps(_mm256_set1_ps(d * xb.d), _mm256_cvtepi32_ps(sumi), acc0);
-                    summs0 += dmin * xb.d * (float)ms0;
+                for (size_t t = 0; t < tc; ++t) {
+                    const __m128 lo = _mm256_castps256_ps128(acc[t]);
+                    const __m128 hi = _mm256_extractf128_ps(acc[t], 1);
+                    __m128 s = _mm_add_ps(lo, hi);
+                    s = _mm_hadd_ps(s, s);
+                    s = _mm_hadd_ps(s, s);
+                    y_batch[(t0 + t) * y_stride + r] = _mm_cvtss_f32(s) + summs[t];
                 }
-            }
-
-            // Final horizontal sum per token, in the GEMV kernel's order.
-            const __m128 lo0 = _mm256_castps256_ps128(acc0);
-            const __m128 hi0 = _mm256_extractf128_ps(acc0, 1);
-            __m128 s0 = _mm_add_ps(lo0, hi0);
-            s0 = _mm_hadd_ps(s0, s0);
-            s0 = _mm_hadd_ps(s0, s0);
-            y_batch[0 * y_stride + r] = _mm_cvtss_f32(s0) + summs0;
-            if (batch_m >= 2) {
-                const __m128 lo1 = _mm256_castps256_ps128(acc1);
-                const __m128 hi1 = _mm256_extractf128_ps(acc1, 1);
-                __m128 s1 = _mm_add_ps(lo1, hi1);
-                s1 = _mm_hadd_ps(s1, s1);
-                s1 = _mm_hadd_ps(s1, s1);
-                y_batch[1 * y_stride + r] = _mm_cvtss_f32(s1) + summs1;
-            }
-            if (batch_m >= 3) {
-                const __m128 lo2 = _mm256_castps256_ps128(acc2);
-                const __m128 hi2 = _mm256_extractf128_ps(acc2, 1);
-                __m128 s2 = _mm_add_ps(lo2, hi2);
-                s2 = _mm_hadd_ps(s2, s2);
-                s2 = _mm_hadd_ps(s2, s2);
-                y_batch[2 * y_stride + r] = _mm_cvtss_f32(s2) + summs2;
-            }
-            if (batch_m >= 4) {
-                const __m128 lo3 = _mm256_castps256_ps128(acc3);
-                const __m128 hi3 = _mm256_extractf128_ps(acc3, 1);
-                __m128 s3 = _mm_add_ps(lo3, hi3);
-                s3 = _mm_hadd_ps(s3, s3);
-                s3 = _mm_hadd_ps(s3, s3);
-                y_batch[3 * y_stride + r] = _mm_cvtss_f32(s3) + summs3;
             }
         }
         return;
     }
 
     // ------------------------------------------------------------------------
-    // Q6_K batch GEMM (prefill path; ffn_down in Q4_K_M mixtures - measured
-    // 71.9% of MiniCPM5-2B prefill with NO batch branch, flat ~184 GF at
-    // 6144x2048 across all B). Decodes each (row, superblock, half, g)
-    // weight pair-vector u01/u23 ONCE (4x __m128 nibble/high-bit unpacks)
-    // and reuses it across all batch_m tokens' q8_K activations.
-    // Accumulation matches the AVX2 Q6_K GEMV kernel bit-for-bit: the same
-    // avx2_dpbusd_u6_s8 (maddubs->madd) int32 lanes, the same -32*bsums
-    // correction on the SAME lane sub-groups, scales applied per lane-group
-    // (sc[g], sc[2+g], sc[4+g], sc[6+g]) in the same order, block result
-    // folded with total += d * (float)isum in block order. B=1 routes to
-    // kt.gemv_rows in gemm_batch_rows, so the B=1-vs-gemv probe holds.
-    // ------------------------------------------------------------------------
-    if (w_type == GgmlType::Q6_K && x_q8k_batch != nullptr) {
+    // Q6_K batch GEMM (prefill path; ffn_down in Q4_K_M mixtures). A/B gate:
+    // MOKSHA_NO_Q6K_BATCH=1 disables THIS branch - the pre-existing
+    // per-superblock/unpack-per-token branch further below then serves the
+    // call (that is the "before" of the A/B).
+    if (w_type == GgmlType::Q6_K && x_q8k_batch != nullptr && !getenv("MOKSHA_NO_Q6K_BATCH")) {
         const size_t nb = k / 256;
-        const __m128i m0f = _mm_set1_epi8(0x0F);
-        const __m128i m30 = _mm_set1_epi8(0x30);
+        const __m256i low_mask6 = _mm256_set1_epi8(0x0F);
+        const __m256i mask_hi26 = _mm256_set1_epi8(0x30);
+        constexpr size_t kTokChunk = 64;
 
         for (size_t r = 0; r < n_rows; ++r) {
             const auto* wb = reinterpret_cast<const block_q6_K*>(w_base + r * row_bytes);
-            float total0 = 0.0f, total1 = 0.0f, total2 = 0.0f, total3 = 0.0f;
+            // Token-group outer / superblock inner with GROUP-LOCAL totals
+            // (the first version accumulated total0..3 ACROSS 4-token groups:
+            // tokens 0..3 double-summed, tokens 4+ never written; caught by
+            // the harness B=8 batch-vs-gemv probe). v3 structure (measured):
+            // SUPERBLOCK-OUTER / token-inner - the (row, superblock) weight
+            // vectors are decoded ONCE for the whole token chunk; per-token
+            // float totals live across the superblock loop in an array, so
+            // each token's fp32 add sequence stays block-ordered and
+            // bit-identical to the B=1 GEMV kernel. Scales and the -32*bsums
+            // corrections ride on int32 lanes: mullo/add are exact in the
+            // integer domain, and each 4-lane group gets its correction
+            // EXACTLY ONCE in its first lane (= the GEMV's single scalar
+            // subtraction per dot_16x2; an earlier 4-lane broadcast
+            // over-subtracted 4x - also caught by the B=8 probe).
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                float totals[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) totals[t] = 0.0f;
 
-            for (size_t sb = 0; sb < nb; ++sb) {
-                if (sb + 2 < nb) {
-                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 1].ql), _MM_HINT_T0);
-                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 2].ql), _MM_HINT_T0);
-                }
-                const float dw = fp16_to_fp32(wb[sb].d);
-                if (dw == 0.0f) continue;
-                if (sb < 64 && zero_masks) {
-                    uint64_t all_z = ~0ULL;
-                    const size_t tmax = (batch_m < 4) ? batch_m : 4;
-                    for (size_t z = 0; z < tmax; ++z) all_z &= zero_masks ? zero_masks[z] : ~0ULL;
-                    if (batch_m < 4 && ((all_z >> sb) & 1ULL)) continue;
-                }
-
-                // Decode the 8 weight vectors of this superblock ONCE:
-                // half-major, then the two 16-byte lane groups per half.
-                // Order per the GEMV kernel: half in {0,1}, g in {0,1};
-                // u01 pairs lane-groups (g, 32+g) of ql with the high bits
-                // of qh, u23 pairs (64+g, 96+g).
-                __m256i w01[4]; // [half][g] -> flattened
-                __m256i w23[4];
-                for (int half = 0; half < 2; ++half) {
-                    const uint8_t* ql = wb[sb].ql + half * 64;
-                    const uint8_t* qh = wb[sb].qh + half * 32;
-                    for (int g = 0; g < 2; ++g) {
-                        const __m128i ql0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + g * 16));
-                        const __m128i ql1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ql + 32 + g * 16));
-                        const __m128i qhv = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qh + g * 16));
-                        const __m128i u0 = _mm_or_si128(_mm_and_si128(ql0, m0f), _mm_and_si128(_mm_slli_epi16(qhv, 4), m30));
-                        const __m128i u1 = _mm_or_si128(_mm_and_si128(ql1, m0f), _mm_and_si128(_mm_slli_epi16(qhv, 2), m30));
-                        const __m128i u2 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql0, 4), m0f), _mm_and_si128(qhv, m30));
-                        const __m128i u3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(ql1, 4), m0f), _mm_and_si128(_mm_srli_epi16(qhv, 2), m30));
-                        w01[2 * half + g] = _mm256_set_m128i(u1, u0);
-                        w23[2 * half + g] = _mm256_set_m128i(u3, u2);
+                for (size_t sb = 0; sb < nb; ++sb) {
+                    if (sb + 2 < nb) {
+                        _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 1].ql), _MM_HINT_T0);
+                        _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 2].ql), _MM_HINT_T0);
                     }
-                }
-                const int8_t* sc = wb[sb].scales;
+                    const float dw = fp16_to_fp32(wb[sb].d);
+                    if (dw == 0.0f) continue;
 
-                size_t t = 0;
-                for (; t + 4 <= batch_m; t += 4) {
-                    if (sb < 64 && zero_masks) {
-                        const uint64_t all_z = zero_masks[t + 0] & zero_masks[t + 1] &
-                                               zero_masks[t + 2] & zero_masks[t + 3];
-                        if ((all_z >> sb) & 1ULL) continue;
-                    }
-                    const block_q8_K& xb0 = x_q8k_batch[(t + 0) * q8k_stride + sb];
-                    const block_q8_K& xb1 = x_q8k_batch[(t + 1) * q8k_stride + sb];
-                    const block_q8_K& xb2 = x_q8k_batch[(t + 2) * q8k_stride + sb];
-                    const block_q8_K& xb3 = x_q8k_batch[(t + 3) * q8k_stride + sb];
-                    const block_q8_K* xbs[4] = {&xb0, &xb1, &xb2, &xb3};
-                    int32_t isums[4] = {0, 0, 0, 0};
-                    for (int ti = 0; ti < 4; ++ti) {
-                        const block_q8_K& xb = *xbs[ti];
-                        // Vector scale/bsum application: scales and -32*bsums
-                        // corrections ride on int32 lanes (mullo/add are exact
-                        // in int regardless of grouping), so this is
-                        // bit-identical to the GEMV kernel's scalar d0..d3
-                        // sums without the per-token stores/extracts.
+                    for (size_t t = 0; t < tc; ++t) {
+                        if (sb < 64 && zero_masks && ((zero_masks[t0 + t] >> sb) & 1ULL)) continue;
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + sb];
                         __m256i sumi = _mm256_setzero_si256();
                         for (int half = 0; half < 2; ++half) {
+                            const uint8_t* ql = wb[sb].ql + half * 64;
+                            const uint8_t* qh = wb[sb].qh + half * 32;
+                            const int8_t*  sc = wb[sb].scales + half * 8;
                             const int8_t*  xq    = xb.qs + half * 128;
                             const int16_t* bsums = xb.bsums + half * 8;
-                            for (int g = 0; g < 2; ++g) {
-                                const __m256i x01 = _mm256_set_m128i(
-                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 32 + g * 16)),
-                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + g * 16)));
-                                const __m256i x23 = _mm256_set_m128i(
-                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 96 + g * 16)),
-                                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 64 + g * 16)));
-                                const __m256i p01 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w01[2 * half + g], x01);
-                                const __m256i p23 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w23[2 * half + g], x23);
-                                const int sg0 = sc[half * 8 + g], sg1 = sc[half * 8 + 2 + g];
-                                const int sg2 = sc[half * 8 + 4 + g], sg3 = sc[half * 8 + 6 + g];
-                                const __m256i sv01 = _mm256_setr_epi32(sg0, sg0, sg0, sg0, sg1, sg1, sg1, sg1);
-                                const __m256i sv23 = _mm256_setr_epi32(sg2, sg2, sg2, sg2, sg3, sg3, sg3, sg3);
-                                const __m256i bv01 = _mm256_setr_epi32(-32 * sg0 * bsums[g], -32 * sg0 * bsums[g],
-                                                                       -32 * sg0 * bsums[g], -32 * sg0 * bsums[g],
-                                                                       -32 * sg1 * bsums[2 + g], -32 * sg1 * bsums[2 + g],
-                                                                       -32 * sg1 * bsums[2 + g], -32 * sg1 * bsums[2 + g]);
-                                const __m256i bv23 = _mm256_setr_epi32(-32 * sg2 * bsums[4 + g], -32 * sg2 * bsums[4 + g],
-                                                                       -32 * sg2 * bsums[4 + g], -32 * sg2 * bsums[4 + g],
-                                                                       -32 * sg3 * bsums[6 + g], -32 * sg3 * bsums[6 + g],
-                                                                       -32 * sg3 * bsums[6 + g], -32 * sg3 * bsums[6 + g]);
-                                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(
-                                    _mm256_mullo_epi32(p01, sv01), bv01));
-                                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(
-                                    _mm256_mullo_epi32(p23, sv23), bv23));
-                            }
+
+                            const __m256i ql0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 0));
+                            const __m256i ql1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 32));
+                            const __m256i qhv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh));
+                            const __m256i w1 = _mm256_or_si256(_mm256_and_si256(ql0, low_mask6),
+                                                               _mm256_and_si256(_mm256_slli_epi16(qhv, 4), mask_hi26));
+                            const __m256i w2 = _mm256_or_si256(_mm256_and_si256(ql1, low_mask6),
+                                                               _mm256_and_si256(_mm256_slli_epi16(qhv, 2), mask_hi26));
+                            const __m256i w3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), low_mask6),
+                                                               _mm256_and_si256(qhv, mask_hi26));
+                            const __m256i w4 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), low_mask6),
+                                                               _mm256_and_si256(_mm256_srli_epi16(qhv, 2), mask_hi26));
+
+                            auto dot_16x2_v = [&](__m256i wv, const int8_t* xp,
+                                                  int s_lo, int s_hi, int b_lo, int b_hi) MOKSHA_TARGET_AVX2 {
+                                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp));
+                                const __m256i p32 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), wv, xv);
+                                const __m256i sv = _mm256_set_epi32(s_hi, s_hi, s_hi, s_hi, s_lo, s_lo, s_lo, s_lo);
+                                // correction once per 4-lane group, in lane 0:
+                                // hsum(mullo + bv) == hsum(mullo) - 32*(s_lo*b_lo + s_hi*b_hi)
+                                const __m256i bv = _mm256_set_epi32(0, 0, 0, -32 * s_hi * b_hi,
+                                                                    0, 0, 0, -32 * s_lo * b_lo);
+                                return _mm256_add_epi32(_mm256_mullo_epi32(p32, sv), bv);
+                            };
+
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w1, xq + 0,  sc[0], sc[1], bsums[0], bsums[1]));
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w2, xq + 32, sc[2], sc[3], bsums[2], bsums[3]));
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w3, xq + 64, sc[4], sc[5], bsums[4], bsums[5]));
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w4, xq + 96, sc[6], sc[7], bsums[6], bsums[7]));
                         }
-                        isums[ti] = hsum256_epi32(sumi);
+                        totals[t] += (dw * xb.d) * static_cast<float>(hsum256_epi32(sumi));
                     }
-                    total0 += (dw * xb0.d) * static_cast<float>(isums[0]);
-                    total1 += (dw * xb1.d) * static_cast<float>(isums[1]);
-                    total2 += (dw * xb2.d) * static_cast<float>(isums[2]);
-                    total3 += (dw * xb3.d) * static_cast<float>(isums[3]);
                 }
 
-                for (; t < batch_m; ++t) {
-                    if (sb < 64 && zero_masks && ((zero_masks[t] >> sb) & 1ULL)) continue;
-                    const block_q8_K& xb = x_q8k_batch[t * q8k_stride + sb];
-                    __m256i sumi = _mm256_setzero_si256();
-                    for (int half = 0; half < 2; ++half) {
-                        const int8_t*  xq    = xb.qs + half * 128;
-                        const int16_t* bsums = xb.bsums + half * 8;
-                        for (int g = 0; g < 2; ++g) {
-                            const __m256i x01 = _mm256_set_m128i(
-                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 32 + g * 16)),
-                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + g * 16)));
-                            const __m256i x23 = _mm256_set_m128i(
-                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 96 + g * 16)),
-                                _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 64 + g * 16)));
-                            const __m256i p01 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w01[2 * half + g], x01);
-                            const __m256i p23 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w23[2 * half + g], x23);
-                            const int sg0 = sc[half * 8 + g], sg1 = sc[half * 8 + 2 + g];
-                            const int sg2 = sc[half * 8 + 4 + g], sg3 = sc[half * 8 + 6 + g];
-                            const __m256i sv01 = _mm256_setr_epi32(sg0, sg0, sg0, sg0, sg1, sg1, sg1, sg1);
-                            const __m256i sv23 = _mm256_setr_epi32(sg2, sg2, sg2, sg2, sg3, sg3, sg3, sg3);
-                            const __m256i bv01 = _mm256_setr_epi32(-32 * sg0 * bsums[g], -32 * sg0 * bsums[g],
-                                                                   -32 * sg0 * bsums[g], -32 * sg0 * bsums[g],
-                                                                   -32 * sg1 * bsums[2 + g], -32 * sg1 * bsums[2 + g],
-                                                                   -32 * sg1 * bsums[2 + g], -32 * sg1 * bsums[2 + g]);
-                            const __m256i bv23 = _mm256_setr_epi32(-32 * sg2 * bsums[4 + g], -32 * sg2 * bsums[4 + g],
-                                                                   -32 * sg2 * bsums[4 + g], -32 * sg2 * bsums[4 + g],
-                                                                   -32 * sg3 * bsums[6 + g], -32 * sg3 * bsums[6 + g],
-                                                                   -32 * sg3 * bsums[6 + g], -32 * sg3 * bsums[6 + g]);
-                            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(
-                                _mm256_mullo_epi32(p01, sv01), bv01));
-                            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(
-                                _mm256_mullo_epi32(p23, sv23), bv23));
-                        }
-                    }
-                    total0 += (dw * xb.d) * static_cast<float>(hsum256_epi32(sumi));
+                for (size_t t = 0; t < tc; ++t) {
+                    y_batch[(t0 + t) * y_stride + r] = totals[t];
                 }
             }
-
-            y_batch[0 * y_stride + r] = total0;
-            if (batch_m >= 2) y_batch[1 * y_stride + r] = total1;
-            if (batch_m >= 3) y_batch[2 * y_stride + r] = total2;
-            if (batch_m >= 4) y_batch[3 * y_stride + r] = total3;
         }
         return;
     }
