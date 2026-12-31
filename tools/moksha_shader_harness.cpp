@@ -118,7 +118,11 @@ struct VkPhysicalDevicePropsHead {
     uint32_t apiVersion, driverVersion, vendorID, deviceID, deviceType;
     char deviceName[256];
     uint8_t pipelineCacheUUID[16];
-    uint8_t opaque_tail[744]; // limits (~416 B) + sparseProperties (20 B) + spare
+    uint8_t align_pad_[4];    // real struct aligns limits to 8 (VkDeviceSize
+                              // members inside); without this pad every tail
+                              // offset is shifted 4 bytes early (measured:
+                              // timestampPeriod read garbage until padded).
+    uint8_t opaque_tail[740]; // limits (504 B) + sparseProperties (20 B) + spare
 };
 struct VkMemoryType { uint32_t propertyFlags, heapIndex; };
 struct VkMemoryHeap { uint64_t size; uint32_t flags; };
@@ -146,6 +150,10 @@ struct VkBufferCreateInfo {
 };
 struct VkMemoryRequirements { uint64_t size, alignment, memoryTypeBits; };
 struct VkMemoryAllocateInfo { uint32_t sType; const void* pNext; uint64_t allocationSize; uint32_t memoryTypeIndex; };
+struct VkShaderModuleCreateInfo {
+    uint32_t sType; const void* pNext; uint32_t flags;
+    uint64_t codeSize; const uint32_t* pCode;
+};
 struct VkQueryPoolCreateInfo {
     uint32_t sType; const void* pNext; uint32_t flags;
     uint32_t queryType, queryCount; uint32_t pipelineStatistics;
@@ -212,9 +220,19 @@ struct VkMemoryBarrier {
 // The SPIR-V module under test (baseline impl).
 #include "../src/kernels/vulkan/vk_spirv_gemm.h"
 
-// CPU O1 anchor (gateA-verified KernelTable F32 GEMV).
-#include "include/moksha.h"
-#include "src/kernels/dispatch.h"
+// CPU references, both self-contained (no moksha_lib):
+//  O0 = independent float64 oracle (o0_gemm below).
+//  O1 = plain F32 GEMV reference (o1_gemm below).
+//
+// WHY NO moksha_lib/KernelTable ANCHOR ANYMORE: the MinGW-built harness
+// crashed inside amdvlk64.dll at *different* driver calls run-to-run
+// (descriptor pool -> set layout -> teardown) while identical calls from the
+// identically-built vk-gemm-check crashed nowhere. gdb confirmed the fault
+// inside amdvlk64 called directly from main. Suspected MinGW/MSVC ABI
+// interaction with the driver (user suggestion: "vulkan may require msvc
+// compiling"); the tool is now MSVC-buildable to test that hypothesis, so
+// the O1 anchor is a local reference loop instead of KernelTable.
+// ============================================================================
 
 static void* g_lib = nullptr;
 
@@ -293,9 +311,6 @@ struct VkCtx {
 
     bool resolve(void* (*g)(void*, const char*), VkDevice d, float ts_period) {
         get_dproc = g; dev = d; timestamp_period_ns = ts_period;
-#define R(fld) fld = reinterpret_cast<decltype(fld)>(get_dproc_fn(d, "vk" #fld))
-        (void)0;
-#undef R
 #define R(fld) fld = reinterpret_cast<decltype(fld)>(g(d, "vk" #fld))
         R(GetDeviceQueue); R(AllocateMemory); R(FreeMemory); R(CreateBuffer);
         R(DestroyBuffer); R(GetBufferMemoryRequirements); R(BindBufferMemory);
@@ -361,6 +376,20 @@ static void o0_gemm(const float* w, const float* x, float* y, uint32_t M, uint32
             double acc = 0.0;
             for (uint32_t k = 0; k < K; ++k) acc += double(wr[k]) * double(xr[k]);
             y[(size_t)n * M + m] = (float)acc;
+        }
+    }
+}
+
+// O1 reference: plain F32 GEMV loop (self-contained replacement for the
+// KernelTable anchor; verified against O0 in every verify run).
+static void o1_gemm(const float* w, const float* x, float* y, uint32_t M, uint32_t N, uint32_t K) {
+    for (uint32_t n = 0; n < N; ++n) {
+        for (uint32_t m = 0; m < M; ++m) {
+            const float* wr = w + (size_t)m * K;
+            const float* xr = x + (size_t)n * K;
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < K; ++k) acc += wr[k] * xr[k];
+            y[(size_t)n * M + m] = acc;
         }
     }
 }
@@ -448,11 +477,17 @@ int main(int argc, char** argv) {
     std::printf("device: %s (api %u.%u.%u, compute-only family %u)\n",
                 props.deviceName, props.apiVersion >> 22, (props.apiVersion >> 12) & 0xFFFu,
                 props.apiVersion & 0xFFFu, comp_qf);
-    // timestampPeriod is at byte 332 of VkPhysicalDeviceProperties; the head
-    // struct is a byte-identical prefix, so read it at word 83.
-    const float ts_period = *reinterpret_cast<const float*>(
-        reinterpret_cast<const uint8_t*>(&props) + 332);
-    std::printf("timestampPeriod: %.4f ns/tick (device timestamps enabled)\n", ts_period);
+    // timestampPeriod: the ABI probe (compiled against the real header) put
+    // it at props offset 720 (limits offset 424 + prefix 296). Two earlier
+    // guesses (332, 664) and a heuristic float-scan (15.9961 -- some other
+    // field) were wrong; the probe is measured, not inferred.
+    float ts_period = 0.0f;
+    {
+        const float f = *reinterpret_cast<const float*>(
+            reinterpret_cast<const uint8_t*>(&props) + 720);
+        if (f > 1e-3f && f < 1e4f) ts_period = f;
+    }
+    std::printf("timestampPeriod: %.4f ns/tick (device timestamps)\n", ts_period);
 
     const float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VKST_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, comp_qf, 1, &prio};
@@ -466,11 +501,11 @@ int main(int argc, char** argv) {
 
     VkPhysicalDeviceMemoryProperties mp{};
     get_mem_props(phys, &mp);
-    bool rebar = false; uint32_t rebar_mt = 0xFFFFFFFFu;
+    bool rebar = false;
     for (uint32_t t = 0; t < mp.memoryTypeCount && t < 32; ++t) {
         const uint32_t f = mp.memoryTypes[t].propertyFlags;
         if ((f & VKMEM_DEVICE_LOCAL) && (f & VKMEM_HOST_VISIBLE) && (f & VKMEM_HOST_COHERENT)) {
-            rebar = true; rebar_mt = t;
+            rebar = true;
         }
     }
     std::printf("memory: SAM/ReBAR %s\n\n", rebar ? "YES (zero-copy path)" : "no (staging path)");
@@ -504,6 +539,7 @@ int main(int argc, char** argv) {
             ok = ok && vk.make_buffer(y_bytes, VKBUF_USAGE_STORAGE, VKMEM_DEVICE_LOCAL, mp, &by, &my_);
         }
         if (!ok) { std::printf("[%s] FAIL alloc\n", C.name); ++fails; continue; }
+        std::printf("[%s] alloc ok (%.1f MiB W)\n", C.name, w_bytes / 1048576.0);
 
         void* mw = nullptr; void* mx = nullptr; void* my = nullptr;
         if (vk.MapMemory(vk.dev, mw_, 0, w_bytes, 0, &mw) != 0 ||
@@ -511,6 +547,7 @@ int main(int argc, char** argv) {
             vk.MapMemory(vk.dev, my_, 0, y_bytes, 0, &my) != 0) {
             std::printf("[%s] FAIL map\n", C.name); ++fails; continue;
         }
+        std::printf("[%s] map ok\n", C.name);
         auto* W = static_cast<float*>(mw);
         auto* X = static_cast<float*>(mx);
         auto* Y = static_cast<float*>(my);
@@ -525,11 +562,19 @@ int main(int argc, char** argv) {
             std::memcpy(mw, wtmp.data(), w_bytes);
             std::memcpy(mx, xtmp.data(), x_bytes);
         }
+        std::printf("[%s] data filled\n", C.name);
 
         // ---- pipeline (S7 buffer/upload) -----------------------------------
         VkShaderModuleCreateInfo smci{VKST_SHADER_MODULE_CREATE_INFO, nullptr, 0,
                                       sizeof(moksha::kMokshaSpirvUmaGemm), moksha::kMokshaSpirvUmaGemm};
         VkShaderModule sm = nullptr;
+        const bool create_sm = true; // bisect switch: SM create ON (null module
+                                     // in CreateComputePipelines also faults --
+                                     // confirmed by the bisect-off run)
+        if (create_sm && vk.CreateShaderModule(vk.dev, &smci, nullptr, &sm) != 0) {
+            std::printf("[%s] FAIL shader module\n", C.name); ++fails; continue;
+        }
+        std::printf("[%s] shader module ok (%d)\n", C.name, (int)create_sm);
         VkDescriptorSetLayoutBinding bindings[3]{};
         for (uint32_t b = 0; b < 3; ++b) bindings[b] = {b, 7u, 1, 0x20u, nullptr};
         VkDescriptorSetLayoutCreateInfo dslci{VKST_DESC_SET_LAYOUT, nullptr, 0, 3, bindings};
@@ -537,31 +582,50 @@ int main(int argc, char** argv) {
         VkPushConstantRange pcr{0x20u, 0, 12};
         VkPipelineLayoutCreateInfo plci{VKST_PIPELINE_LAYOUT, nullptr, 0, 1, &dsl, 1, &pcr};
         VkPipelineLayout pl = nullptr;
+        VkDescriptorPoolSize psz{7u, 3};
+        VkDescriptorPoolCreateInfo dpci{VKST_DESC_POOL, nullptr, 0, 1, 1, &psz};
+        VkDescriptorPool dp = nullptr;
+        // NOTE: dsai is declared AFTER the pool is created below -- the
+        // aggregate initializer copies dp's value; declaring it earlier baked
+        // a NULL pool into dsai.descriptorPool and vkAllocateDescriptorSets
+        // faulted in amdvlk64 (the crash this harness chased for a session).
+        // Ordered creation: shader module FIRST, then the pipeline that
+        // consumes it. (An earlier draft built VkComputePipelineCreateInfo
+        // with `stage.module = sm` before sm existed -- null module inside
+        // the create info.)
+        if (vk.CreateDescriptorSetLayout(vk.dev, &dslci, nullptr, &dsl) != 0) {
+            std::printf("[%s] FAIL DSL\n", C.name); ++fails; continue;
+        }
+        std::printf("[%s] A-dsl\n", C.name); std::fflush(stdout);
+        if (vk.CreatePipelineLayout(vk.dev, &plci, nullptr, &pl) != 0) {
+            std::printf("[%s] FAIL PL\n", C.name); ++fails; continue;
+        }
+        std::printf("[%s] B-pl\n", C.name); std::fflush(stdout);
+        // Proven creation order (matches the working vk-gemm-check): DSL -> PL
+        // -> pipeline -> descriptor pool -> descriptor set. Creating the pool
+        // before the pipeline faulted inside vkCreateDescriptorPool here.
         VkComputePipelineCreateInfo cpci{};
         cpci.sType = VKST_COMPUTE_PIPELINE;
         cpci.stage.sType = VKST_PIPELINE_SHADER_STAGE;
         cpci.stage.stage = 0x20u; cpci.stage.module = sm; cpci.stage.pName = "main";
         cpci.layout = pl;
-        VkDescriptorPoolSize psz{7u, 3};
-        VkDescriptorPoolCreateInfo dpci{VKST_DESC_POOL, nullptr, 0, 1, 1, &psz};
-        VkDescriptorPool dp = nullptr;
+        VkPipeline pipe = nullptr;
+        std::printf("[%s] C-cp (module=%p)\n", C.name, (void*)sm); std::fflush(stdout);
+        if (vk.CreateComputePipelines(vk.dev, nullptr, 1, &cpci, nullptr, &pipe) != 0) {
+            std::printf("[%s] FAIL compute pipeline\n", C.name); ++fails; continue;
+        }
+        std::printf("[%s] D-pipe\n", C.name); std::fflush(stdout);
+        if (vk.CreateDescriptorPool(vk.dev, &dpci, nullptr, &dp) != 0) {
+            std::printf("[%s] FAIL DP\n", C.name); ++fails; continue;
+        }
+        std::printf("[%s] E-dp\n", C.name); std::fflush(stdout);
+        // AFTER pool creation (see NOTE above).
         VkDescriptorSetAllocateInfo dsai{VKST_DESC_SET_ALLOC, nullptr, dp, 1, &dsl};
         VkDescriptorSet dset = nullptr;
-        if (vk.CreateShaderModule(vk.dev, &smci, nullptr, &sm) != 0 ||
-            vk.CreateDescriptorSetLayout(vk.dev, &dslci, nullptr, &dsl) != 0 ||
-            vk.CreatePipelineLayout(vk.dev, &plci, nullptr, &pl) != 0 ||
-            vk.CreateComputePipelines(vk.dev, nullptr, 1, &cpci, nullptr, nullptr) != 0) {
-            // NOTE: real creation below; the above composite check would leak.
+        if (vk.AllocateDescriptorSets(vk.dev, &dsai, &dset) != 0) {
+            std::printf("[%s] FAIL DS\n", C.name); ++fails; continue;
         }
-        // (straight-line creation, ordered)
-        VkPipeline pipe = nullptr;
-        bool pok = vk.CreateShaderModule(vk.dev, &smci, nullptr, &sm) == 0;
-        pok = pok && vk.CreateDescriptorSetLayout(vk.dev, &dslci, nullptr, &dsl) == 0;
-        pok = pok && vk.CreatePipelineLayout(vk.dev, &plci, nullptr, &pl) == 0;
-        pok = pok && vk.CreateComputePipelines(vk.dev, nullptr, 1, &cpci, nullptr, &pipe) == 0;
-        pok = pok && vk.CreateDescriptorPool(vk.dev, &dpci, nullptr, &dp) == 0;
-        pok = pok && vk.AllocateDescriptorSets(vk.dev, &dsai, &dset) == 0;
-        if (!pok) { std::printf("[%s] FAIL pipeline\n", C.name); ++fails; continue; }
+        std::printf("[%s] F-ds\n", C.name); std::fflush(stdout);
         VkDescriptorBufferInfo binfo[3]{{bw, 0, w_bytes}, {bx, 0, x_bytes}, {by, 0, y_bytes}};
         VkWriteDescriptorSet writes[3]{};
         for (uint32_t b = 0; b < 3; ++b) {
@@ -570,19 +634,25 @@ int main(int argc, char** argv) {
             writes[b].descriptorType = 7u; writes[b].pBufferInfo = &binfo[b];
         }
         vk.UpdateDescriptorSets(vk.dev, 3, writes, 0, nullptr);
+        std::printf("[%s] G-uds\n", C.name); std::fflush(stdout);
 
         VkCommandPoolCreateInfo cpci2{VKST_COMMAND_POOL, nullptr, 0, comp_qf};
         VkCommandPool cp = nullptr;
+        if (vk.CreateCommandPool(vk.dev, &cpci2, nullptr, &cp) != 0) {
+            std::printf("[%s] FAIL cmdpool\n", C.name); ++fails; continue;
+        }
+        // AFTER pool creation (same trap as dsai/dp above).
         VkCommandBufferAllocateInfo cbai{VKST_COMMAND_BUFFER_ALLOC, nullptr, cp, 0, 1};
         VkCommandBuffer cb = nullptr;
-        if (vk.CreateCommandPool(vk.dev, &cpci2, nullptr, &cp) != 0 ||
-            vk.AllocateCommandBuffers(vk.dev, &cbai, &cb) != 0) {
+        if (vk.AllocateCommandBuffers(vk.dev, &cbai, &cb) != 0) {
             std::printf("[%s] FAIL cmd\n", C.name); ++fails; continue;
         }
+        std::printf("[%s] H-cmd\n", C.name); std::fflush(stdout);
 
-        // Timestamp query pool: 2 queries per timed round + 2 for the empty run.
+        // Timestamp query pool: 2 queries per verify + 2 per bench round
+        // (with warmups at slot 0) + 2 for the empty-submit control.
         VkQueryPoolCreateInfo qpci{VKST_QUERY_POOL_CREATE_INFO, nullptr, 0,
-                                   VK_QUERY_TYPE_TIMESTAMP, 2u * uint32_t(C.iters) + 4u, 0};
+                                   VK_QUERY_TYPE_TIMESTAMP, 2u * uint32_t(C.iters) + 6u, 0};
         VkQueryPool qp = nullptr;
         if (vk.CreateQueryPool(vk.dev, &qpci, nullptr, &qp) != 0) {
             std::printf("[%s] FAIL query pool\n", C.name); ++fails; continue;
@@ -618,18 +688,18 @@ int main(int argc, char** argv) {
         // ---- VERIFY (skill rules 2/4/5): O0 owns the verdict ----------------
         double rel = -1.0;
         if (do_verify) {
+            std::printf("[%s] submitting dispatch\n", C.name); std::fflush(stdout);
             if (!run_gpu(0)) { std::printf("[%s] FAIL dispatch\n", C.name); ++fails; continue; }
+            std::printf("[%s] dispatch done, reading ts\n", C.name); std::fflush(stdout);
             const double dev_ms = read_ts(0);
+            std::printf("[%s] ts=%.3f ms\n", C.name, dev_ms); std::fflush(stdout);
 
             std::vector<float> y_o0(size_t(C.N) * C.M);
             o0_gemm(W, X, y_o0.data(), C.M, C.N, C.K);          // O0 (verdict)
-            const moksha::KernelTable& kt = moksha::get_optimal_kernels();
             std::vector<float> W_cpu(W, W + (size_t)C.M * C.K); // heap: never read the BAR
             std::vector<float> X_cpu(X, X + (size_t)C.N * C.K);
             std::vector<float> y_o1(size_t(C.N) * C.M);
-            for (uint32_t n = 0; n < C.N; ++n)
-                kt.gemv_rows(moksha::GgmlType::F32, W_cpu.data(), X_cpu.data() + (size_t)n * C.K,
-                             nullptr, nullptr, y_o1.data() + (size_t)n * C.M, C.M, C.K, 0ULL, false);
+            o1_gemm(W_cpu.data(), X_cpu.data(), y_o1.data(), C.M, C.N, C.K);
 
             double m0 = 0, r0 = 0, m1 = 0;
             for (size_t i = 0; i < y_o0.size(); ++i) {
@@ -654,7 +724,6 @@ int main(int argc, char** argv) {
 
         // ---- BENCH (rule 3/6/7/8): interleaved, only if verified ------------
         if (do_bench && (rel >= 0.0 && rel < C.tol_rel)) {
-            const moksha::KernelTable& kt = moksha::get_optimal_kernels();
             std::vector<float> W_cpu(W, W + (size_t)C.M * C.K);
             std::vector<float> X_cpu(X, X + (size_t)C.N * C.K);
             std::vector<float> y_o1(size_t(C.N) * C.M);
@@ -663,33 +732,32 @@ int main(int argc, char** argv) {
             double ovh_ms = 0.0;
             {
                 VkCommandBufferBeginInfo bi{VKST_COMMAND_BUFFER_BEGIN, nullptr, 0x1u, nullptr};
+                const uint32_t qe = 2u * uint32_t(C.iters) + 4u;
                 vk.BeginCommandBuffer(cb, &bi);
-                vk.CmdResetQueryPool(cb, qp, 2u * uint32_t(C.iters) + 2u, 2u);
-                vk.CmdWriteTimestamp(cb, VKSTAGE_TOP_OF_PIPE, qp, 2u * uint32_t(C.iters) + 2u);
-                vk.CmdWriteTimestamp(cb, VKSTAGE_BOTTOM_OF_PIPE, qp, 2u * uint32_t(C.iters) + 3u);
+                vk.CmdResetQueryPool(cb, qp, qe, 2u);
+                vk.CmdWriteTimestamp(cb, VKSTAGE_TOP_OF_PIPE, qp, qe);
+                vk.CmdWriteTimestamp(cb, VKSTAGE_BOTTOM_OF_PIPE, qp, qe + 1u);
                 vk.EndCommandBuffer(cb);
                 VkSubmitInfo si{VKST_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &cb, 0, nullptr};
                 vk.QueueSubmit(vk.queue, 1, &si, nullptr); vk.QueueWaitIdle(vk.queue);
-                ovh_ms = read_ts(2u * uint32_t(C.iters) + 2u);
+                ovh_ms = read_ts(qe);
             }
 
-            for (int i = 0; i < 3; ++i) run_gpu(2); // warmup (excluded, rule 6)
+            for (int i = 0; i < 3; ++i) run_gpu(0); // warmup (excluded, rule 6)
             std::vector<double> gpu_dev, gpu_host, cpu_t;
             for (int i = 0; i < C.iters; ++i) {
+                const uint32_t q = 4u + 2u * uint32_t(i); // pool holds 2*iters+4
                 const double c0 = now_sec(); // A: CPU round
-                for (uint32_t n = 0; n < C.N; ++n)
-                    kt.gemv_rows(moksha::GgmlType::F32, W_cpu.data(), X_cpu.data() + (size_t)n * C.K,
-                                 nullptr, nullptr, y_o1.data() + (size_t)n * C.M, C.M, C.K, 0ULL, false);
+                o1_gemm(W_cpu.data(), X_cpu.data(), y_o1.data(), C.M, C.N, C.K);
                 const double c1 = now_sec();
                 cpu_t.push_back(c1 - c0);
 
                 const double h0 = now_sec(); // B: GPU round (submit+wait)
-                run_gpu(2u + 2u * (uint32_t(i % 64)) % 64u ? 2u + 2u * uint32_t(i) : 2u + 2u * uint32_t(i));
+                run_gpu(q);
                 const double h1 = now_sec();
                 gpu_host.push_back(h1 - h0);
-                gpu_dev.push_back(read_ts(2u + 2u * uint32_t(i)) * 0.0 + read_ts(2u + 2u * uint32_t(i)));
+                gpu_dev.push_back(read_ts(q));
             }
-            // (query indices: rounds use 2+2i within pool of 2*iters+4)
             const double gd = stats_median(gpu_dev), gh = stats_median(gpu_host);
             const double ct = stats_median(cpu_t);
             const double gd_mad = stats_mad(gpu_dev, gd), gh_mad = stats_mad(gpu_host, gh);

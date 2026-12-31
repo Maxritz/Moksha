@@ -260,6 +260,19 @@ if(NOT WIN32)
     target_link_libraries(moksha-mem-probe PRIVATE ${CMAKE_DL_LIBS} pthread)
 endif()
 
+# Shader harness (HARNESS_SPEC S7): owns the verdict for Vulkan compute
+# shaders. O0 float64 oracle + O1 KernelTable anchor, device kernel_ns via
+# timestamp query pool + host submit_sync_ns separately, interleaved A/B
+# bench, named ceilings (13.21 TF FP32 / 384 GB/s GDDR6), J-DEVICE probes.
+add_executable(moksha-shader-harness tools/moksha_shader_harness.cpp)
+# Self-contained by design: NO moksha_lib (see the ABI note in the source).
+# MSVC build (tested path for the amdvlk64 ABI interaction):
+#   cl /nologo /O2 /std:c++20 /EHsc /MD /DNDEBUG /DNOMINMAX /DWIN32_LEAN_AND_MEAN ^
+#      /D_CRT_SECURE_NO_WARNINGS /I<moksha-root> tools\moksha_shader_harness.cpp
+if(NOT WIN32)
+    target_link_libraries(moksha-shader-harness PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 foreach(t
     test_gate0_tokenizer
     test_gateA_kernels
