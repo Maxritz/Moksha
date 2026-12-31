@@ -1876,33 +1876,39 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                     const float dw = fp16_to_fp32(wb[sb].d);
                     if (dw == 0.0f) continue;
 
+                    // Decode the superblock's 8 weight vectors ONCE for the
+                    // whole token chunk (the v3-rewrite had this inside the
+                    // per-token loop: 10+ lane ops x 2 halves per token).
+                    __m256i wv[8];
+                    for (int half = 0; half < 2; ++half) {
+                        const uint8_t* ql = wb[sb].ql + half * 64;
+                        const uint8_t* qh = wb[sb].qh + half * 32;
+                        const __m256i ql0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 0));
+                        const __m256i ql1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 32));
+                        const __m256i qhv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh));
+                        wv[half * 4 + 0] = _mm256_or_si256(_mm256_and_si256(ql0, low_mask6),
+                                                           _mm256_and_si256(_mm256_slli_epi16(qhv, 4), mask_hi26));
+                        wv[half * 4 + 1] = _mm256_or_si256(_mm256_and_si256(ql1, low_mask6),
+                                                           _mm256_and_si256(_mm256_slli_epi16(qhv, 2), mask_hi26));
+                        wv[half * 4 + 2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), low_mask6),
+                                                           _mm256_and_si256(qhv, mask_hi26));
+                        wv[half * 4 + 3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), low_mask6),
+                                                           _mm256_and_si256(_mm256_srli_epi16(qhv, 2), mask_hi26));
+                    }
+                    const int8_t* sc_all = wb[sb].scales;
+
                     for (size_t t = 0; t < tc; ++t) {
                         if (sb < 64 && zero_masks && ((zero_masks[t0 + t] >> sb) & 1ULL)) continue;
                         const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + sb];
                         __m256i sumi = _mm256_setzero_si256();
                         for (int half = 0; half < 2; ++half) {
-                            const uint8_t* ql = wb[sb].ql + half * 64;
-                            const uint8_t* qh = wb[sb].qh + half * 32;
-                            const int8_t*  sc = wb[sb].scales + half * 8;
                             const int8_t*  xq    = xb.qs + half * 128;
                             const int16_t* bsums = xb.bsums + half * 8;
-
-                            const __m256i ql0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 0));
-                            const __m256i ql1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ql + 32));
-                            const __m256i qhv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(qh));
-                            const __m256i w1 = _mm256_or_si256(_mm256_and_si256(ql0, low_mask6),
-                                                               _mm256_and_si256(_mm256_slli_epi16(qhv, 4), mask_hi26));
-                            const __m256i w2 = _mm256_or_si256(_mm256_and_si256(ql1, low_mask6),
-                                                               _mm256_and_si256(_mm256_slli_epi16(qhv, 2), mask_hi26));
-                            const __m256i w3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql0, 4), low_mask6),
-                                                               _mm256_and_si256(qhv, mask_hi26));
-                            const __m256i w4 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(ql1, 4), low_mask6),
-                                                               _mm256_and_si256(_mm256_srli_epi16(qhv, 2), mask_hi26));
-
-                            auto dot_16x2_v = [&](__m256i wv, const int8_t* xp,
+                            const int8_t*  sc    = sc_all + half * 8;
+                            auto dot_16x2_v = [&](__m256i wvec, const int8_t* xp,
                                                   int s_lo, int s_hi, int b_lo, int b_hi) MOKSHA_TARGET_AVX2 {
                                 const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp));
-                                const __m256i p32 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), wv, xv);
+                                const __m256i p32 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), wvec, xv);
                                 const __m256i sv = _mm256_set_epi32(s_hi, s_hi, s_hi, s_hi, s_lo, s_lo, s_lo, s_lo);
                                 // correction once per 4-lane group, in lane 0:
                                 // hsum(mullo + bv) == hsum(mullo) - 32*(s_lo*b_lo + s_hi*b_hi)
@@ -1911,10 +1917,10 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                                 return _mm256_add_epi32(_mm256_mullo_epi32(p32, sv), bv);
                             };
 
-                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w1, xq + 0,  sc[0], sc[1], bsums[0], bsums[1]));
-                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w2, xq + 32, sc[2], sc[3], bsums[2], bsums[3]));
-                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w3, xq + 64, sc[4], sc[5], bsums[4], bsums[5]));
-                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(w4, xq + 96, sc[6], sc[7], bsums[6], bsums[7]));
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(wv[half * 4 + 0], xq + 0,  sc[0], sc[1], bsums[0], bsums[1]));
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(wv[half * 4 + 1], xq + 32, sc[2], sc[3], bsums[2], bsums[3]));
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(wv[half * 4 + 2], xq + 64, sc[4], sc[5], bsums[4], bsums[5]));
+                            sumi = _mm256_add_epi32(sumi, dot_16x2_v(wv[half * 4 + 3], xq + 96, sc[6], sc[7], bsums[6], bsums[7]));
                         }
                         totals[t] += (dw * xb.d) * static_cast<float>(hsum256_epi32(sumi));
                     }

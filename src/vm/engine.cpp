@@ -37,7 +37,10 @@ struct EnginePhaseTimer {
     uint64_t pf_qkv_ns   = 0;   // batched QKV GEMM
     uint64_t pf_attn_ns  = 0;   // per-token rope+KV store+attention_decode loop
     uint64_t pf_wo_ns    = 0;   // batched WO GEMM
-    uint64_t pf_ffn_ns   = 0;   // batched dense FFN GEMMs
+    uint64_t pf_ffn_ns   = 0;   // batched dense FFN GEMMs (gate_up + down)
+    uint64_t pf_ffn_gu_ns = 0;  //   sub: gate/up GEMM portion
+    uint64_t pf_ffn_dn_ns = 0;  //   sub: down-proj GEMM portion
+    uint64_t pf_ffn_midq_ns = 0; // sub: mid quantize_q8_K + hadamard before down
     uint64_t pf_moe_ns   = 0;   // MoE layer-major prefill block
     uint64_t pf_prep_ns  = 0;   // norms + quantize + hadamard prep loops
     uint32_t pf_chunks   = 0;
@@ -3301,8 +3304,10 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 PHASE_END(pf_prep_ns); }
 
                 { PHASE_BEGIN(pf_ffn_ns);
+                { PHASE_BEGIN(pf_ffn_gu_ns);
                 parallel_gemm_gate_up(eff_lb.w_gate, eff_lb.w_up, act, pf_ffn_in_, d_m,
                                       pf_q8k_, pf_q80_, pf_ffn_gate_, pf_ffn_up_, n_ff, B);
+                PHASE_END(pf_ffn_gu_ns); }
                 PHASE_END(pf_ffn_ns); }
 
                 const uint32_t n_panels    = n_ff / 256;
@@ -3315,6 +3320,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 uint64_t       zmasks[kPrefillChunk] = {};
 
                 { PHASE_BEGIN(pf_prep_ns);
+                { PHASE_BEGIN(pf_ffn_midq_ns);
                 for (uint32_t b = 0; b < B; ++b) {
                     float* mid_b = pf_ffn_gate_ + static_cast<size_t>(b) * n_ff;
                     if (eff_lb.w_down.hadamard_fwd && hp_.hadamard.enabled) {
@@ -3337,11 +3343,14 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                         }
                     }
                 }
+                PHASE_END(pf_ffn_midq_ns); }
                 PHASE_END(pf_prep_ns); }
 
                 { PHASE_BEGIN(pf_ffn_ns);
+                { PHASE_BEGIN(pf_ffn_dn_ns);
                 parallel_gemm(eff_lb.w_down, pf_ffn_gate_, n_ff, pf_q8k_, pf_q80_, pf_ffn_out_, d_m, B,
                               use_skip ? zmasks : nullptr);
+                PHASE_END(pf_ffn_dn_ns); }
                 PHASE_END(pf_ffn_ns); }
                 for (uint32_t b = 0; b < B; ++b) {
                     float*       hb = pf_h_ + static_cast<size_t>(b) * d_m;
@@ -3502,13 +3511,15 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
         const uint64_t qkv = g_ephase.pf_qkv_ns, attn = g_ephase.pf_attn_ns,
                        wo  = g_ephase.pf_wo_ns, ffn  = g_ephase.pf_ffn_ns,
                        moe = g_ephase.pf_moe_ns, prep = g_ephase.pf_prep_ns;
+        const uint64_t fgu = g_ephase.pf_ffn_gu_ns, fdn = g_ephase.pf_ffn_dn_ns,
+                       fmq = g_ephase.pf_ffn_midq_ns;
         const double tot_ms = (qkv + attn + wo + ffn + moe + prep) * 1e-6;
         const double wall_ms = (pal::monotonic_ns() - pf_ns_begin) * 1e-6;
         std::fprintf(stderr, "\n[SHERLOCK-PF] prefill rows=%u chunks=%u wall=%.1fms phases-sum=%.1fms\n"
                              "  qkv_gemm  : %8.1fms (%5.1f%%)\n"
                              "  attn/loop : %8.1fms (%5.1f%%)  <-- batched dispatch (see d3dd4e5)\n"
                              "  wo_gemm   : %8.1fms (%5.1f%%)\n"
-                             "  ffn_gemm  : %8.1fms (%5.1f%%)\n"
+                             "  ffn_gemm  : %8.1fms (%5.1f%%)  { gate_up %8.1f | mid_q %8.1f | down %8.1f }\n"
                              "  moe_block : %8.1fms (%5.1f%%)\n"
                              "  prep(norm): %8.1fms (%5.1f%%)\n",
                      g_ephase.pf_rows, g_ephase.pf_chunks, wall_ms, tot_ms,
@@ -3516,6 +3527,7 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                      attn * 1e-6, attn * 100.0 / (tot_ms * 1e6 + 1e-9),
                      wo * 1e-6,   wo   * 100.0 / (tot_ms * 1e6 + 1e-9),
                      ffn * 1e-6,  ffn  * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     fgu * 1e-6,  fmq * 1e-6, fdn * 1e-6,
                      moe * 1e-6,  moe  * 100.0 / (tot_ms * 1e6 + 1e-9),
                      prep * 1e-6, prep * 100.0 / (tot_ms * 1e6 + 1e-9));
     }
