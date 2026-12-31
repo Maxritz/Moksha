@@ -10,6 +10,9 @@ Status legend: `[ ]` not measured, `[~]` partial, `[x]` measured with evidence.
 
 ---
 
+## Workflow
+For each component: **CPU first** (implement/compare, harness, correctness) -> **GPU Vulkan second** (same component, harness, correctness vs CPU) -> record before/after -> next component.
+
 ## 0. Harness/trace infrastructure (must exist before optimization)
 
 - [x] `tools/moksha_kernel_harness.cpp` — scalar-vs-opt GEMV per quant type; selfcheck; DRAM BW (`--bw`). Metrics: GB/s, max_abs_diff.
