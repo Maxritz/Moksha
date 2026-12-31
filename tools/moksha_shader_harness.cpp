@@ -77,10 +77,15 @@
 #define VKACC_SHADER_WRITE  0x00000040u
 #define VKACC_HOST_READ     0x00002000u
 #define VKACC_SHADER_READ   0x00000020u
+// Pipeline stage bits (verified against the spec table; an earlier draft had
+// BOTTOM_OF_PIPE=0x1000 (TRANSFER!) and HOST=0x40 (LATE_FRAGMENT_TESTS!) --
+// the bogus barrier made amdvlk64 drop the BOTTOM_OF_PIPE timestamp write,
+// which read back as t1=0 and a ~2^63-tick delta).
 #define VKSTAGE_COMPUTE     0x00000800u
-#define VKSTAGE_HOST        0x00000040u
+#define VKSTAGE_TRANSFER    0x00001000u
+#define VKSTAGE_BOTTOM_OF_PIPE 0x00002000u
+#define VKSTAGE_HOST        0x00004000u
 #define VKSTAGE_TOP_OF_PIPE 0x00000001u
-#define VKSTAGE_BOTTOM_OF_PIPE 0x00001000u
 
 #define VKBUF_USAGE_STORAGE      0x20u
 #define VKMEM_DEVICE_LOCAL       0x1u
@@ -322,6 +327,13 @@ struct VkCtx {
         R(BeginCommandBuffer); R(EndCommandBuffer); R(QueueSubmit); R(QueueWaitIdle);
         R(CmdBindPipeline); R(CmdBindDescriptorSets); R(CmdPushConstants);
         R(CmdDispatch); R(CmdPipelineBarrier); R(CmdWriteTimestamp); R(CmdResetQueryPool);
+        // Traps recorded live: a NULL CmdWriteTimestamp silently no-ops?? No --
+        // validate it: if any timestamp fn is NULL the driver thunk table is
+        // missing the entry (RADV/AMDVLK expose vkCmd* as trampolines).
+        if (!CmdWriteTimestamp || !CmdResetQueryPool) {
+            std::printf("  [resolve] CmdWriteTimestamp=%p CmdResetQueryPool=%p  <-- NULL!\n",
+                        (void*)CmdWriteTimestamp, (void*)CmdResetQueryPool);
+        }
         R(DestroyCommandPool); R(DestroyDescriptorPool); R(DestroyPipeline);
         R(DestroyPipelineLayout); R(DestroyDescriptorSetLayout); R(DestroyShaderModule);
         R(DestroyDevice);
@@ -457,7 +469,7 @@ int main(int argc, char** argv) {
 
     // COMPUTE-only queue family first (async compute engines, not the 3D units).
     VkPhysicalDevice phys = nullptr; VkPhysicalDevicePropsHead props{};
-    uint32_t comp_qf = 0xFFFFFFFFu;
+    uint32_t comp_qf = 0xFFFFFFFFu; uint32_t ts_valid_bits = 0;
     for (int pass = 0; pass < 2 && !phys; ++pass) {
         for (uint32_t i = 0; i < ndev && !phys; ++i) {
             get_props(devs[i], &props);
@@ -469,14 +481,17 @@ int main(int argc, char** argv) {
             for (uint32_t q = 0; q < qn; ++q) {
                 const bool compute  = (qp[q].queueFlags & 0x02u) && qp[q].queueCount;
                 const bool graphics = (qp[q].queueFlags & 0x01u);
-                if (compute && (pass == 1 || !graphics)) { phys = devs[i]; comp_qf = q; break; }
+                if (compute && (pass == 1 || !graphics)) {
+                    phys = devs[i]; comp_qf = q;
+                    ts_valid_bits = qp[q].timestampValidBits; break;
+                }
             }
         }
     }
     if (!phys) { std::printf("[FAIL] no compute device\n"); return 3; }
-    std::printf("device: %s (api %u.%u.%u, compute-only family %u)\n",
+    std::printf("device: %s (api %u.%u.%u, compute-only family %u, timestampValidBits %u)\n",
                 props.deviceName, props.apiVersion >> 22, (props.apiVersion >> 12) & 0xFFFu,
-                props.apiVersion & 0xFFFu, comp_qf);
+                props.apiVersion & 0xFFFu, comp_qf, ts_valid_bits);
     // timestampPeriod: the ABI probe (compiled against the real header) put
     // it at props offset 720 (limits offset 424 + prefix 296). Two earlier
     // guesses (332, 664) and a heuristic float-scan (15.9961 -- some other
@@ -666,11 +681,14 @@ int main(int argc, char** argv) {
             VkCommandBufferBeginInfo bi{VKST_COMMAND_BUFFER_BEGIN, nullptr, 0x1u, nullptr};
             if (vk.BeginCommandBuffer(cb, &bi) != 0) return false;
             vk.CmdResetQueryPool(cb, qp, qidx, 2u);
-            vk.CmdWriteTimestamp(cb, VKSTAGE_TOP_OF_PIPE, qp, qidx);
+            vk.CmdWriteTimestamp(cb, VKSTAGE_COMPUTE, qp, qidx);
             vk.CmdBindPipeline(cb, 1, pipe);
             vk.CmdBindDescriptorSets(cb, 1, pl, 0, 1, &dset, 0, nullptr);
             vk.CmdPushConstants(cb, pl, 0x20u, 0, 12, pc);
             vk.CmdDispatch(cb, groups, 1, 1);
+            // Bottom timestamp on BOTTOM_OF_PIPE (0x2000 -- the correct value;
+            // COMPUTE stage also read back 0 on this AMDVLK driver, as did
+            // the earlier 0x1000 mis-constant).
             vk.CmdWriteTimestamp(cb, VKSTAGE_BOTTOM_OF_PIPE, qp, qidx + 1u);
             VkMemoryBarrier mb{VKST_MEMORY_BARRIER, nullptr, VKACC_SHADER_WRITE, VKACC_HOST_READ};
             vk.CmdPipelineBarrier(cb, VKSTAGE_COMPUTE, VKSTAGE_HOST, 0, 1, &mb, 0, nullptr, 0, nullptr);
@@ -679,10 +697,26 @@ int main(int argc, char** argv) {
             return vk.QueueSubmit(vk.queue, 1, &si, nullptr) == 0 && vk.QueueWaitIdle(vk.queue) == 0;
         };
         auto read_ts = [&](uint32_t qidx) -> double { // returns device ms
-            uint64_t t[2] = {0, 0};
+            // VK_QUERY_RESULT_64_BIT (1) | VK_QUERY_RESULT_WAIT_BIT (2):
+            // without WAIT the driver may return UNAVAILABLE slots as
+            // undefined words. (An earlier draft passed 0x40, which is not a
+            // valid query-result flag at all.) Timestamps above
+            // timestampValidBits are also undefined (spec) -- mask to the
+            // family's valid width regardless.
+            uint64_t t[4] = {0, 0, 0, 0};
+            // 64-bit + WAIT + WITH_AVAILABILITY: results come back as
+            // {ts0, avail0, ts1, avail1} so we can see if the driver marked
+            // the second write available at all.
             if (vk.GetQueryPoolResults(vk.dev, qp, qidx, 2, sizeof(t), t,
-                                       sizeof(t), VK_QUERY_RESULT_64_BIT) != 0) return -1.0;
-            return double(t[1] - t[0]) * double(ts_period) / 1e6;
+                                       sizeof(t), 0x1u | 0x2u | 0x4u) != 0) return -1.0;
+            std::printf("      [ts-raw] t0=%llu a0=%llu t1=%llu a1=%llu period=%.4f valid=%u\n",
+                        (unsigned long long)t[0], (unsigned long long)t[1],
+                        (unsigned long long)t[2], (unsigned long long)t[3],
+                        ts_period, ts_valid_bits);
+            const uint64_t mask = (ts_valid_bits >= 64 || ts_valid_bits == 0)
+                                  ? ~0ULL : ((1ULL << ts_valid_bits) - 1ULL);
+            const uint64_t d = (t[2] & mask) - (t[0] & mask);
+            return double(d) * double(ts_period) / 1e6;
         };
 
         // ---- VERIFY (skill rules 2/4/5): O0 owns the verdict ----------------
