@@ -537,3 +537,27 @@ generation hash-identical to the frozen pre-change binary
 Remaining attn_batch headroom: ~53 ns/attend is still 2-3x a pure
 fp16-dot+exp+fmadd; the next suspects are dot_rotated_q_key's mode
 dispatch per attend and the exact-island/ring slot arithmetic.
+
+### 14.11 F32 batch GEMM (2027-01-01)
+
+Discovery: avx2_gemm_batch_rows had NO F32 branch - F32 fell through to
+per-token gemv_rows (the measured 101-174 GF).
+
+Kernel rewrite (27ac639): 2-row x 4-token microkernel, 16 NAMED
+accumulator registers (even/odd pair per row-token = the F32 GEMV's
+acc0/acc1 split, so the add order is bit-identical; B=8 batch-vs-gemv
+[OK]). Variant A/B on the probe (1024x3072 12T):
+- 4r x 1t (array accs): 147 GF - W re-read B times, L3-bound
+- 2r x 2t: 152 GF
+- 2r x 4t (array accs): 176 GF - runtime-indexed acc arrays SPILL;
+  named registers are the difference
+- 1r x 8t (named): 173 GF - 8 x-loads per weight load starve ports
+- 2r x 4t (named): 200-216 GF  <- shipped
+
+Lesson: named accumulators vs arrays is worth ~40 GF here; the
+compiler cannot keep runtime-indexed register arrays in registers.
+
+Ceiling analysis: at B=32 the aggregate weight traffic is B/4 x W =
+~400 GB/s from L3 - the kernel is now L3-bandwidth-bound, not
+latency-bound. Further gains need weight-stream overlap or smaller
+re-read factors with wider register budgets (AVX-512 class).
