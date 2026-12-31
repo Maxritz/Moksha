@@ -725,7 +725,7 @@ int main(int argc, char** argv) {
     // reference on this box is ~560 GFLOP/s (measured E2E, pp512).
     {
         struct GCase { moksha::GgmlType type; const char* name; };
-        const GCase gcases[] = {{moksha::GgmlType::F32,"F32"},{moksha::GgmlType::Q8_0,"Q8_0"},{moksha::GgmlType::Q4_K,"Q4_K"},{moksha::GgmlType::IQ3_S,"IQ3_S"}};
+        const GCase gcases[] = {{moksha::GgmlType::F32,"F32"},{moksha::GgmlType::Q8_0,"Q8_0"},{moksha::GgmlType::Q4_K,"Q4_K"},{moksha::GgmlType::Q5_K,"Q5_K"},{moksha::GgmlType::IQ3_S,"IQ3_S"}};
         std::printf("\n[PREFILL GEMM gemm_batch_rows] rows=%u k=%u threads=12 (gflop/s; llama CPU ref ~560)\n", n_rows, k);
         std::printf("%-8s %6s %12s %12s %12s\n", "type", "B", "gflop/s", "GB/s(w)", "us/call");
         for (const auto& g : gcases) {
