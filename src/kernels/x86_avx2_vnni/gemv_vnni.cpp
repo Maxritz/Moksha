@@ -3,6 +3,7 @@
 #include "src/kernels/dispatch.h"
 #include "src/kernels/ggml_iq_tables.h"
 #include <immintrin.h>
+#include <cstring>
 
 namespace moksha {
 
@@ -179,6 +180,70 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
                 sumf += (double)d * (double)hsum256_epi32(sum12);
             }
             y_out[r] = (float)sumf;
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // IQ3_XXS: true AVX2 q8_K dot (from scratch, replaces the scalar-decode
+    // fallback). Grid via set_epi32; sign bytes expanded through the 64-bit
+    // keven table (ksigns64 == GGML keven_signs_q2xs) and sign_epi8; dot via
+    // maddubs->madd with scale 2*ls+1. Integer part is exact; block results
+    // accumulate in double and the row is scaled by 0.25 (GGML-verified;
+    // also fixes the old scalar 0.125 2x error). Requires k % QK_K == 0 and
+    // x_q8k. Block-exact-zero skipping is not applied, matching ref_scalar
+    // for IQ types.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ3_XXS && x_q8k && (k % QK_K) == 0) {
+        const size_t nb = k / QK_K;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq3_xxs*>(w_base + r * row_bytes);
+            double sumf = 0.0;
+            for (size_t i = 0; i < nb; ++i) {
+                const float d = fp16_to_fp32(b[i].d) * x_q8k[i].d;
+                const uint8_t* q3  = b[i].qs;
+                const uint8_t* gas = b[i].qs + QK_K/4;
+                const int8_t*  q8  = x_q8k[i].qs;
+                __m256i sumi1 = _mm256_setzero_si256();
+                __m256i sumi2 = _mm256_setzero_si256();
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 2) {
+                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    const __m256i q2_1 = _mm256_set_epi32((int)iq3xxs_grid[q3[7]], (int)iq3xxs_grid[q3[6]],
+                                                          (int)iq3xxs_grid[q3[5]], (int)iq3xxs_grid[q3[4]],
+                                                          (int)iq3xxs_grid[q3[3]], (int)iq3xxs_grid[q3[2]],
+                                                          (int)iq3xxs_grid[q3[1]], (int)iq3xxs_grid[q3[0]]);
+                    q3 += 8;
+                    const __m256i q2_2 = _mm256_set_epi32((int)iq3xxs_grid[q3[7]], (int)iq3xxs_grid[q3[6]],
+                                                          (int)iq3xxs_grid[q3[5]], (int)iq3xxs_grid[q3[4]],
+                                                          (int)iq3xxs_grid[q3[3]], (int)iq3xxs_grid[q3[2]],
+                                                          (int)iq3xxs_grid[q3[1]], (int)iq3xxs_grid[q3[0]]);
+                    q3 += 8;
+                    uint32_t aux32[2];
+                    std::memcpy(aux32, gas, 8); gas += 8;
+                    const __m256i s2_1 = _mm256_set_epi64x((long long)ksigns64[(aux32[0] >> 21) & 127],
+                                                           (long long)ksigns64[(aux32[0] >> 14) & 127],
+                                                           (long long)ksigns64[(aux32[0] >>  7) & 127],
+                                                           (long long)ksigns64[(aux32[0] >>  0) & 127]);
+                    const __m256i s2_2 = _mm256_set_epi64x((long long)ksigns64[(aux32[1] >> 21) & 127],
+                                                           (long long)ksigns64[(aux32[1] >> 14) & 127],
+                                                           (long long)ksigns64[(aux32[1] >>  7) & 127],
+                                                           (long long)ksigns64[(aux32[1] >>  0) & 127]);
+                    // ksigns64 bytes are 0x00/0xff: negate via xor/sub (sign_epi8
+                    // would treat 0x00 as "zero", not "positive").
+                    const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8_1), s2_1);
+                    const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2);
+                    const __m256i dot1  = _mm256_maddubs_epi16(q2_1, q8s_1);
+                    const __m256i dot2  = _mm256_maddubs_epi16(q2_2, q8s_2);
+                    const short ls1 = (short)(2u * (aux32[0] >> 28) + 1u);
+                    const short ls2 = (short)(2u * (aux32[1] >> 28) + 1u);
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls1)));
+                    sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls2)));
+                }
+                const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                sumf += (double)d * (double)hsum256_epi32(sum12);
+            }
+            y_out[r] = (float)(0.25 * sumf);
         }
         return;
     }

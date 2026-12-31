@@ -1231,7 +1231,10 @@ void scalar_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTRICT w_rows,
                         }
                         sumf += (double)d * (double)bsum;
                     }
-                    y_out[r] = (float)(0.125 * sumf);
+                    // Factor 0.25: matches GGML vec_dot_iq3_xxs_q8_K and this file's
+                    // own dequant path (db = d*(0.5+s)*0.5 = d*(2s+1)/4). The old
+                    // 0.125 factor was a 2x error vs both.
+                    y_out[r] = (float)(0.25 * sumf);
                     continue;
                 }
                 std::vector<float> tmp(k, 0.0f);
