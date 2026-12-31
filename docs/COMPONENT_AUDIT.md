@@ -110,8 +110,10 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [x] Probe works (RX 6700 XT detected). Pipeline not ready / F32 UMA only.
 - [ ] Harness: init/shutdown time; capability report.
 ### 7.2 `vk_uma_ctx.cpp` / `vk_spirv_gemm.h`
+- [~] Baseline F32 SPIR-V GEMM: verified vs O0 float64 oracle on all 4 S7 cases (rel <= 2.02e-06) + benched (honest numbers after unit/timestamp-barrier fixes): decode 0.742 ms = 22.6 GFLOP/s (0.17% of 13.21 TF), prefill 15.2 ms = 17.7 GFLOP/s (0.13%). Host dispatch ~0.24 ms fixed. Bottleneck: one-output-per-invocation scalar shader, 40 CUs idle.
+- [~] S7 shader harness (`tools/moksha_shader_harness.cpp`): landed (audit 14.4) — O0 verdict, ReBAR zero-copy, device kernel_ns vs host submit_sync_ns split, empty-submit control, interleaved A/B, J-DEVICE probes.
+- [ ] Tiled GEMM candidate: generator `tools/gen_vk_gemm_tiled.py` written (1 inv = 4 W-rows x 1 token, /4 X traffic, 4 independent FMA chains); NOT yet assembled/spirv-val'd/A-B'd.
 - [ ] Quantized Vulkan GEMV/GEMM kernels (ALL quants) — not implemented. Start Q8_0, then Q4_K, then others.
-- [ ] Harness: correctness vs CPU scalar; GB/s; dispatch latency; VRAM/shared-memory usage.
 ### 7.3 `vk_expert_affinity.cpp/h`
 - [ ] Harness: expert pin/migration cost; correctness.
 
