@@ -483,15 +483,8 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
                     auto dot_16x2 = [&](__m256i wu6, const int8_t* xp, int s_lo, int s_hi, int b_lo, int b_hi) MOKSHA_TARGET_AVX2 -> int32_t {
                         const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xp));
                         const __m256i p32 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), wu6, xv);
-                        const __m128i plo = _mm256_castsi256_si128(p32);
-                        const __m128i phi = _mm256_extracti128_si256(p32, 1);
-                        __m128i slo = _mm_hadd_epi32(plo, plo);
-                        slo         = _mm_hadd_epi32(slo, slo);
-                        __m128i shi = _mm_hadd_epi32(phi, phi);
-                        shi         = _mm_hadd_epi32(shi, shi);
-                        const int32_t d_lo = _mm_cvtsi128_si32(slo) - 32 * b_lo;
-                        const int32_t d_hi = _mm_cvtsi128_si32(shi) - 32 * b_hi;
-                        return s_lo * d_lo + s_hi * d_hi;
+                        const __m256i sv = _mm256_set_epi32(s_hi,s_hi,s_hi,s_hi, s_lo,s_lo,s_lo,s_lo);
+                        return hsum256_epi32(_mm256_mullo_epi32(p32, sv)) - 32 * (s_lo * b_lo + s_hi * b_hi);
                     };
 
                     isum += dot_16x2(w1, xq + 0,  sc[0], sc[1], bs[0], bs[1]);
