@@ -1644,6 +1644,111 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
         return;
     }
 
+    // ------------------------------------------------------------------------
+    // IQ3_S batch GEMM (prefill path). The GEMV IQ3_S kernel above spends
+    // most of its work on ROW data: 9-bit grid-index assembly + 512-entry
+    // iq3s_grid gather + sign expansion. In the batch path that work is
+    // done ONCE per (row, superblock) and reused across all batch_m tokens'
+    // q8_K activations, so the per-token cost drops to 2 loads + 2
+    // maddubs + 2 madd per 32-lane pair. Accumulation contract matches the
+    // GEMV kernel bit-for-bit: int32 lanes via maddubs->madd with the same
+    // per-sub-block scale multiply, block results accumulated in double.
+    // B=1 still routes to kt.gemv_rows (dispatch in gemm_batch_rows), so
+    // the B=1-vs-gemv bit-exactness probe stays meaningful.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ3_S && x_q8k_batch != nullptr && (k % QK_K) == 0) {
+        static const uint8_t k_sign_sel[32] = {0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+                                               2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3};
+        static const uint8_t k_sign_bit[32] = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128,
+                                               1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128};
+        const __m256i sign_sel = _mm256_loadu_si256((const __m256i*)k_sign_sel);
+        const __m256i sign_bit = _mm256_loadu_si256((const __m256i*)k_sign_bit);
+        const size_t nb = k / QK_K;
+        // Tokens are processed in chunks of at most 64 so the per-row block
+        // decode (the expensive grid gather) can live in a fixed stack
+        // accumulator window while keeping the double-precision accumulation
+        // the GEMV kernel uses (block sums accumulate in double, one final
+        // cast to float). The engine's prefill chunk is 32, so the decode
+        // amortization is full in practice.
+        constexpr size_t kTokChunk = 64;
+
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq3_s*>(w_base + r * row_bytes);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                double acc[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) acc[t] = 0.0;
+
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint8_t* qs = b[i].qs;
+                    const uint8_t* qh = b[i].qh;
+                    const uint8_t* sp = b[i].signs;
+
+                    // ---- decode this row's superblock ONCE per token-chunk
+                    // into 8 lane-vectors (one per 32-lane sub-block) of grid
+                    // values and signs, exactly as the GEMV kernel builds them.
+                    __m256i grid[8];   // maddubs operand A (unsigned 0..127 grid bytes)
+                    __m256i sgn[8];    // cmpeq mask for the xor/negate sign trick
+                    for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 2) {
+                        alignas(32) uint32_t ix[16];
+                        for (int m = 0; m < 8; ++m) {
+                            ix[m]   = (uint32_t)qs[m]   | (((uint32_t)qh[ib32+0] << (8 - m)) & 256u);
+                            ix[8+m] = (uint32_t)qs[8+m] | (((uint32_t)qh[ib32+1] << (8 - m)) & 256u);
+                        }
+                        const int pair = ib32 / 2; // 0..3 indexes the 4 sub-block pairs
+                        grid[2*pair+0] = _mm256_set_epi32((int)iq3s_grid[ix[ 7]], (int)iq3s_grid[ix[ 6]],
+                                                          (int)iq3s_grid[ix[ 5]], (int)iq3s_grid[ix[ 4]],
+                                                          (int)iq3s_grid[ix[ 3]], (int)iq3s_grid[ix[ 2]],
+                                                          (int)iq3s_grid[ix[ 1]], (int)iq3s_grid[ix[ 0]]);
+                        grid[2*pair+1] = _mm256_set_epi32((int)iq3s_grid[ix[15]], (int)iq3s_grid[ix[14]],
+                                                          (int)iq3s_grid[ix[13]], (int)iq3s_grid[ix[12]],
+                                                          (int)iq3s_grid[ix[11]], (int)iq3s_grid[ix[10]],
+                                                          (int)iq3s_grid[ix[ 9]], (int)iq3s_grid[ix[ 8]]);
+                        __m256i aux = _mm256_set1_epi32((int)((uint32_t)sp[0] | ((uint32_t)sp[1] << 8) |
+                                                              ((uint32_t)sp[2] << 16) | ((uint32_t)sp[3] << 24)));
+                        aux = _mm256_and_si256(_mm256_shuffle_epi8(aux, sign_sel), sign_bit);
+                        sgn[2*pair+0] = _mm256_cmpeq_epi8(aux, sign_bit);
+                        aux = _mm256_set1_epi32((int)((uint32_t)sp[4] | ((uint32_t)sp[5] << 8) |
+                                                      ((uint32_t)sp[6] << 16) | ((uint32_t)sp[7] << 24)));
+                        aux = _mm256_and_si256(_mm256_shuffle_epi8(aux, sign_sel), sign_bit);
+                        sgn[2*pair+1] = _mm256_cmpeq_epi8(aux, sign_bit);
+                        sp += 8;
+                        qs += 16;
+                    }
+
+                    // per-sub-block scales (2 nibbles per scales byte)
+                    short ls[8];
+                    for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 2) {
+                        ls[ib32+0] = (short)(2u * (uint32_t)(b[i].scales[ib32/2] & 0xf) + 1u);
+                        ls[ib32+1] = (short)(2u * (uint32_t)(b[i].scales[ib32/2] >> 4) + 1u);
+                    }
+
+                    // ---- per-token dot: same op order as the GEMV kernel
+                    for (size_t t = 0; t < tc; ++t) {
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
+                        const int8_t* q8 = xb.qs;
+                        __m256i sumi1 = _mm256_setzero_si256();
+                        __m256i sumi2 = _mm256_setzero_si256();
+                        for (int pair = 0; pair < 4; ++pair) {
+                            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(sgn[2*pair+0], q8_1), sgn[2*pair+0]);
+                            const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(sgn[2*pair+1], q8_2), sgn[2*pair+1]);
+                            const __m256i dot1 = _mm256_maddubs_epi16(grid[2*pair+0], q8s_1);
+                            const __m256i dot2 = _mm256_maddubs_epi16(grid[2*pair+1], q8s_2);
+                            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls[2*pair+0])));
+                            sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls[2*pair+1])));
+                        }
+                        acc[t] += (double)fp16_to_fp32(b[i].d) * (double)xb.d *
+                                  (double)hsum256_epi32(_mm256_add_epi32(sumi1, sumi2));
+                    }
+                }
+                for (size_t t = 0; t < tc; ++t) y_batch[(t0 + t) * y_stride + r] = (float)acc[t];
+            }
+        }
+        return;
+    }
+
     if (w_type == GgmlType::Q8_0 && x_q80_batch != nullptr) {
         // B-blocking (MEASURED, kernel probe 8192x2048 12T): the 4x4
         // microkernel peaks at B=8 (356 GFLOP/s) and regresses ~20% at
