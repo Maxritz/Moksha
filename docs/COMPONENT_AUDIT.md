@@ -419,3 +419,37 @@ Evidence (kernel probe 1024x3072 12T, GFLOP/s):
   (both dominated by per-token work), then a Q5_K batch kernel (ffn_down
   is Q5_K here and uses the Q4_K-structure batch kernel? no - Q5_K has NO
   batch branch, it also falls through; that is the next kernel to write).
+
+### 14.7 Q5_K + Q6_K batch GEMMs (2027-01-01)
+
+Both were per-token GEMV fallthroughs in avx2_gemm_batch_rows; both now
+decode (row, superblock) weight data once and reuse it across the batch.
+
+Q5_K batch (d3a142a):
+- High-bit plane folded into nibbles -> 8 unsigned 5-bit vectors once;
+  per-token fp32 acc via fmadd(d*xb.d, cvtepi32(sumi)), scalar summs,
+  final hsum(acc)+summs - bit-for-bit the AVX2 Q5_K GEMV order.
+- Kernel probe: 1024x3072 B=32 358 GF | 3072x1024 B=32 433 GF.
+- E2E: s1-mini-IQ3_M +2.4% (its Q5_K ffn_down was already served fast by
+  the 4-row GEMV tile path at k=1024 - honest A/B with MOKSHA_NO_Q5K_BATCH:
+  216.4 vs 221.5 tok/s). Kept: Q5_K-heavy models, and the decode-once
+  structure is the one the other K-quants share.
+
+Q6_K batch (5589859) - TWO attempts, the first one failed and is recorded:
+- v1 (scalar d0..d3 lane extraction per token, GEMV-style): REGRESSED -
+  6144x2048 B=32 134 GF vs 163 at B=1. The GEMV's scalar extraction does
+  not amortize; do not ship scalar lane extraction in a batch kernel.
+- v2 (final): scales and the -32*bsums correction ride on int32 lanes via
+  mullo_epi32/add_epi32 - exact in the integer domain regardless of
+  grouping, so bit-identical to the GEMV scalar path, with zero per-token
+  stores. 6144x2048 12T: B=1 163 (gemv route) -> B=8 228, B=16 235,
+  B=32 230 (+41% over fallthrough). 1024x3072: B=32 180.
+- E2E MiniCPM5-2B Q4_K_M (43 Q6_K tensors, ffn phase was 71.9% of
+  prefill): 256-tok prefill 67.3 -> 70.5 tok/s, ffn 2605 -> 2430 ms;
+  CLI 2158-tok prefill 37.0 -> 41.6 tok/s (+12%).
+- Verification: selfcheck ALL PASS (incl. Q5_K/Q6_K opt-O0 2.4e-05/1.5e-05),
+  gateA PASS, test_iq ALL PASS, 44/44 ctest.
+
+Batch-branch coverage in avx2_gemm_batch_rows now: Q4_K, Q5_K, Q6_K,
+Q8_0, IQ3_S, F16/BF16. Remaining fallthrough: Q2_K, Q3_K, IQ2_*, IQ1_*,
+TQ*, and F32 (still per-token; F32 measured 101-174 GF vs ~560 ref).
