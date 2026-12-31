@@ -68,6 +68,33 @@ make check                            # 43/43 verification suites (Gate 0 .. Gat
 ./build/bin/moksha --model qwen3-8b-q4km.gguf --prompt-file book.txt --ctx 262144 --kv turbo4
 ```
 
+### Windows (CMake + Ninja, MinGW/MSVC)
+
+```powershell
+cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release -DMOKSHA_CPU_ARCH=znver3
+cmake --build build-win -j 4
+ctest --test-dir build-win --output-on-failure -j 4
+
+.\build-win\bin\moksha.exe --model E:\Llama-3.2-1B-Instruct-Q8_0.gguf --prompt "Hello, how are you?" --max-tokens 64 --threads 4 --no-spec
+.\build-win\bin\moksha.exe --model E:\s1-mini-IQ3_S.gguf --plan
+```
+
+### Optimal switches (measured examples)
+
+| Goal | Switches | Notes |
+|---|---|---|
+| Fastest CPU decode (BW-bound dense) | `--threads 4 --no-spec --kv fp16` | 5600X: 4T gave best decode BW (39.8 GB/s peak); 6T higher prefill, similar decode. |
+| Prefill-heavy | `--threads 6 --no-spec` | More threads help prefill on 5600X. |
+| Measure decode only (steady state) | `--prompt "short" --max-tokens 128 --no-spec` | Longer decode gives stable tok/s. |
+| Long context | `--ctx 32768 --kv turbo4` (or `roto4`) | Use `--plan`/`--suggest-ctx` first. |
+| Debug/trace | env `MOKSHA_TRACE=1` | SHERLOCK per-op breakdown (gated; default off). |
+| Vulkan probe (experimental) | `--vulkan-uma` | Current tree: F32 UMA prefill probe only; quantized Vulkan kernels not yet implemented. |
+| Determinism | `--seed <N> --temp 0` | Greedy/deterministic. |
+
+**Measured (5600X, znver3, 4T, no-spec):** Llama-3.2-1B Q8_0 prefill 34.5 / decode 28.3 tok/s; Tiny-Moe Q4_K_M prefill ~528 / decode ~146 tok/s (overhead-dominated); Bonsai-2-2B PTQ1_0 decode 13.0 tok/s; s1-mini IQ3_S decode 13.0 tok/s; Qwen2-1.5B IQ1_M decode 5.5 tok/s.
+
+> When adding a new feature/switch/env setting, update this guide with the flag, default, and an example command.
+
 Three binaries are produced in `build/bin/`:
 
 | Binary | Purpose |
