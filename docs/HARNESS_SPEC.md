@@ -216,6 +216,32 @@ harness report --last
 No component is "done" without: baseline harness + candidate harness + correctness + before/after numbers.
 
 
+## Research queue (per component)
+
+For each component, keep a research section. Do not mix research notes into implementation; the section stays until the item is tested/landed or rejected with evidence.
+
+Template:
+
+```text
+Component: <name>
+Question: <what we need to improve/fix/add>
+Sources:
+  - arxiv/paper: <title/link/notes>
+  - reference impl: <llama.cpp/veltra/vLLM/SGLang/other>
+  - online note: <RDNA2/Vulkan/backend caveat>
+Findings:
+  - <method/approach> -> <expected benefit> -> <risk>
+Candidates to add:
+  - [ ] <impl/feature> (adapter: <name>) - test case: <id>
+Decision:
+  - keep/reject/defer + before/after evidence
+```
+
+Rules:
+- Every “found item” becomes a candidate with a case ID.
+- No candidate is “done” until harness correctness + perf numbers exist.
+- External refs (llama.cpp, veltra, vLLM, SGLang, basalt, magnitude, strata, etc.) are compared through the same contract.
+
 ## Coverage expansion (4% -> 99% target)
 
 ### Case taxonomy (must cover all)
