@@ -341,3 +341,47 @@ Traps this harness burned down (all measured, not inferred):
   disproven, kept as documentation).
 - SPIR-V module under test spirv-val CLEAN (357 words, extracted via
   MOKSHA_SPV_OP macro expansion).
+
+### 14.5 Prefill phase instrumentation + the two prefill fixes (2027-01-01)
+
+Instrumentation first, fixes second (skill rule: never optimize by guesswork).
+
+Instrumentation:
+- SHERLOCK-PF phase timers (MOKSHA_TRACE=1) added to
+  `run_prefill_chunk_batched` (engine.cpp): pf_qkv/pf_attn/pf_wo/pf_ffn/
+  pf_moe/pf_prep, printed at end of `prefill()`. Before this, prefill had
+  ZERO observability — decode had phase timers, prefill did not.
+- Measured split (Llama-1B Q8_0, 512-tok prefill, 12T): ffn_gemm 67.6%,
+  attn/loop 21.0%, qkv 6.4%, wo 4.4%, prep 0.6%. The GEMM probe alone said
+  "GEMM is slow"; the phase split said which GEMM and what else.
+
+Fix 1 - Q8_0 batch-GEMM rewrite + B-blocking (commits 574e2de, 2c7ca43):
+- 2-row microkernel -> 4-row x 4-token (activation line serves 4 rows, 16
+  concurrent maddubs chains). 2048x4096 12T: B=32 228->342 GF (regression
+  fixed), B=8 314->348, B=1 158->205.
+- B-blocking: B>8 dispatched as 8-token sub-batches (measured sweet spot;
+  B>=16 regressed ~20% at the true FFN shape 8192x2048). 8192x2048 B=32:
+  268->318 GF.
+- E2E: prefill 77 -> 114 tok/s on this model, ffn phase 3.37->2.77 s.
+
+Fix 2 - batched prefill attention + exact-ring bug (commit d3dd4e5):
+- attn/loop was B pool dispatches per layer (kv_.attention_decode per token
+  inside the batched chunk). New `KvCache::attention_decode_batch`: one
+  dispatch over the (B x n_heads) tile space; per-(token,head) math
+  unchanged. attn/loop 1021->854 ms.
+- BUG the A/B exposed: kExactLocalRing=32 was overwritten within one
+  32-token store burst (store t clobbers the cell of t-32), so tokens
+  earlier in the chunk read clobbered exact-local cells. Only the chunk's
+  LAST token was unaffected - the single-position layer trace looked clean
+  at layer 0 and diverged first at layer 1 attn_heads (measured: l2
+  1.7303 vs 1.7275, identical q/k/v). Ring 32->64 (16 window + 32
+  in-flight chunk + 8 spec snapshots).
+- Verification: layer traces bit-identical batched-vs-interleaved;
+  24-token generation hash-identical to the pre-change binary; 44/44
+  ctest; gateA PASS; 24-token self-consistency across chunk shapes.
+
+Verification gate for ANY prefill-path change (add to HARNESS_SPEC habits):
+stash A/B on identical prompt+seed, MOKSHA_TRACE_LAYER hash compare, AND
+full-generation text hash compare - a single-position trace is necessary
+but NOT sufficient (it watches one token; in-chunk order bugs hit the
+others).

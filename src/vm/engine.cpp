@@ -3506,7 +3506,7 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
         const double wall_ms = (pal::monotonic_ns() - pf_ns_begin) * 1e-6;
         std::fprintf(stderr, "\n[SHERLOCK-PF] prefill rows=%u chunks=%u wall=%.1fms phases-sum=%.1fms\n"
                              "  qkv_gemm  : %8.1fms (%5.1f%%)\n"
-                             "  attn/loop : %8.1fms (%5.1f%%)  <-- per-token, NOT batched\n"
+                             "  attn/loop : %8.1fms (%5.1f%%)  <-- batched dispatch (see d3dd4e5)\n"
                              "  wo_gemm   : %8.1fms (%5.1f%%)\n"
                              "  ffn_gemm  : %8.1fms (%5.1f%%)\n"
                              "  moe_block : %8.1fms (%5.1f%%)\n"
