@@ -1315,7 +1315,9 @@ void scalar_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTRICT w_rows,
                             const int delta = (qh[ib] & 0x8000) ? -1 : 1;
                             int lsum = 0;
                             for (int l = 0; l < 4; ++l) {
-                                const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid) + (qs[l] | ((((qh[ib] >> (3*l)) & 7) << 8)));
+                                // Element indexing (GGML): iq1s_grid entries are 8 bytes each.
+                                // The old byte-offset form (cast-then-add) read 8x too far.
+                                const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid + (qs[l] | ((((qh[ib] >> (3*l)) & 7) << 8))));
                                 for (int j = 0; j < 8; ++j) lsum += (int)q8[j] * (int)grid[j];
                                 q8 += 8;
                             }
@@ -1357,7 +1359,9 @@ void scalar_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTRICT w_rows,
                             const int delta3 = (qh[1] & 0x80) ? -1 : 1;
                             int sum1_0 = 0, sum1_1 = 0, sum2_0 = 0, sum2_1 = 0;
                             for (int l = 0; l < 4; ++l) {
-                                const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid) + (qs[l] | ((((uint16_t)qh[l/2] << (8 - 4*(l%2))) & 0x700)));
+                                // Element indexing (GGML): iq1s_grid entries are 8 bytes each.
+                                // The old byte-offset form (cast-then-add) read 8x too far.
+                                const int8_t* grid = reinterpret_cast<const int8_t*>(iq1s_grid + (qs[l] | ((((uint16_t)qh[l/2] << (8 - 4*(l%2))) & 0x700))));
                                 int lsum1 = 0, lsum2 = 0;
                                 for (int j = 0; j < 8; ++j) { lsum1 += (int)q8[j] * (int)grid[j]; lsum2 += (int)q8[j]; }
                                 q8 += 8;
