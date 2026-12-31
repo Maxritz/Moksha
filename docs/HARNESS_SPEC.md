@@ -202,15 +202,20 @@ Components: `http.cpp/http_win32.cpp`, `openai_server.cpp`, `chat_template.cpp`,
 - Unsupported archs: explicit report.
 - Reference compare: llama.cpp where available (and note backend-specific caveats).
 
-## Command sketch
+## CLI (normative)
 
 ```text
-harness list
-harness run --stage B --component gemv --quant q4_k --impl scalar --case 256x4096
-harness compare --stage C --component rmsnorm --baseline scalar --candidate avx2
-harness pipeline --model tiny-moe --swap C.gemv=avx2 --baseline default
-harness report --last
+harness list [--stage <A|B|C|D|E>] [--component <name>] [--impl <name>]
+harness show --case <case_id>
+harness run --case <case_id> --impl <name> [--threads N] [--affinity <list>] [--cache cold|warm] [--runs N] [--warmup N] [--out <dir>]
+harness compare --case <case_id> --baseline <impl> --candidate <impl> [--threads N] [--runs N] [--warmup N] [--out <dir>]
+harness pipeline --model <path|id> --swap <stage.component=impl>[,...] --baseline <impl|default> [--threads N] [--out <dir>]
+harness report --in <run_dir|report.json> [--md <file>]
+harness baseline save --in <run_dir> --name <baseline_name>
+harness baseline check --in <run_dir> --against <baseline_name> [--threshold-pct N]
 ```
+
+Defaults (normative): `--threads=1` (unless case sets), `--warmup=2`, `--runs=10`, `--cache=warm`, `--out=./harness_runs/<timestamp>_<case_id>/`, `--threshold-pct=5`.
 
 ## Rule
 No component is "done" without: baseline harness + candidate harness + correctness + before/after numbers.
@@ -371,3 +376,60 @@ Supports kinds: cpu, gpu, accelerator, external. External adapters wrap binaries
 - [ ] JSON+MD reports emitted.
 - [ ] External reference adapter works.
 - [ ] End-to-end model matrix runs.
+
+
+## Case ID convention (normative)
+
+```text
+<stage>.<component>.<quant_or_model>.<shape>.<cache>.<tN>
+example: C.gemv.q4_k.m256n1k4096.warm.t4
+```
+Case IDs are stable, unique, and used for baselines/reports.
+
+## File formats (normative)
+
+### case.json
+Required fields: `id, stage, component, impl, quant?, model?, shape?, threads, seed, cache_mode, layout, reference, tolerance, runs`. Optional: `affinity, env, notes, source`.
+
+### jtag.jsonl (one record per line)
+```json
+{"name":"J-GEMV","stage":"C","component":"gemv","impl":"avx2","case":"...","bytes_in":0,"bytes_out":0,"calls":1,"ns":0,"checksum":"sha256:...","aux":{}}
+```
+Required: `name, stage, component, impl, case, bytes_in, bytes_out, calls, ns`. `checksum` required at stage boundaries.
+
+### report.json
+Required: `case_id, impl, baseline?, env, verify{pass,max_diff,tolerance}, perf{median_ns,min_ns,p95_ns,runs,warmup,throughput,bytes,calls,threads,cache_mode}, jtag_file, timestamp`.
+
+### baseline.json
+Same as report.json plus `baseline_name, machine_id`.
+
+## Artifact layout
+
+```text
+harness_runs/<timestamp>_<case_id>/
+  case.json
+  jtag.jsonl
+  report.json
+  report.md
+  stdout.log
+  stderr.log
+```
+
+## Boundary checksums / goldens
+- Stage boundaries emit checksum (sha256 of canonical output bytes).
+- Golden outputs stored only when explicitly saved: `goldens/<case_id>/<impl>.bin` + metadata.
+- Layout changes require a measured conversion stage; no silent reinterpretation.
+
+## Adapter packaging / versioning / sandbox (external)
+- Adapters are registered by manifest: `name, version, kind, command/entry, supports, env`.
+- Version recorded in report.
+- External adapters run as subprocess with declared inputs/outputs only; no harness-core special cases.
+- Timeout and capture stdout/stderr; nonzero/timeout => BUILD_OR_LOAD_FAIL or NONDETERMINISTIC_OR_TIMEOUT.
+
+## Environment capture (required in report)
+- OS/arch, CPU/GPU, driver/runtime version, threads/affinity, build flags, git commit, timestamp.
+
+## Regression gate
+- `baseline check` compares median_ns (or tok/s) and max_diff.
+- PERF_REGRESSION when slowdown > `--threshold-pct` and verify PASS.
+- VERIFY_FAIL takes precedence.
