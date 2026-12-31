@@ -28,6 +28,20 @@ Baseline (5600X, znver3, Llama-3.2-1B Q8_0, RESIDENT, 4T): prefill 34.5/decode 2
 - [x] Add bytes/read, rows*cols, and calls per component to trace. Evidence (1B Q8_0, 4T, 20 decode steps, MOKSHA_TRACE=1): gemv total 1621 calls/14429 MiB (attn 1280/3400 MiB, ffn+other 341/11029 MiB), logits 20 calls/5323 MiB rows=128256 cols=2048, norm 0.43ms/661 calls, tp dispatches=1717 futex_waits=198.
 - [x] Add logits GEMV size/bytes in trace. SHERLOCK shows logits rows/cols/calls/bytes+time (e.g. 1B Q8_0 4T: 128256x2048, 20 calls, 5323 MiB/20 steps, ~7.75ms/step).
 
+## P0 - Architecture support (unsupported local models)
+- [ ] `phi3` (phi-3-mini-128k-instruct-iq2_xxs-imat.gguf, ggml-model-IQ1_S.gguf) — add tensor contract / arch mapping.
+- [ ] `mistral3` (Ministral-3-3B-Instruct-2512-Abliterated-Tuned-IQ3_M.gguf).
+- [ ] `bitnet` (bitnet-b1.58-2B-4T-TQ2_0.gguf) — ternary/bitnet arch.
+- [ ] `dory2` (NVIDIA-Nemotron-Labs-Dory2.0-4B-abliterated-Q4_K_M.gguf).
+- [ ] `laguna` (Laguna-XS.2-IQ4_XS.gguf).
+- [ ] `inkling2_loop` (26B-A1.5B-Inkling-The-Deckard4-GLM-ps1-HERE2-Q4_K_M.gguf, Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf).
+- [ ] `muse-glimmer` (Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf, Muse-Glimmer-1.5-30B-Ora-2.5bpw.gguf).
+- [ ] `qwen4exp` / Qwen3.8-Flash-Next / Qwen4-35B-A3B (Whittle-Next-27B-A3B-v4.4, mtp-Qwen3.8-Flash-Next-shared, Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS, Qwen3.8-Flash-Next-REAP-320-YMQ-M-TI, Qwen4-35B-A3B-Uncensored-AD).
+- [ ] `k2-horizon` (K2-Horizon-MoVA-36B-A4B-Q4_K_M.gguf).
+- [ ] `deepseek4-dspark` / DeepSeek V4 (DeepSeek-V4-Flash-0731-K160-REAP-MTP..., V4.1 Coder IQ2_XXS parts) — large/experimental.
+- [ ] `dflash` / `dflash-draft` / `dspine` / `dspark` / `mtp` (dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K, dspark-Inkling-2-Mini BF16/Q8_0, gemma-4-12B-it-DFlash, Ornith-1.5-122B-DFlash2 Q2_0/Q4_K_M, Qwen3.8-27B-DSpine-b16, Qwen4-35B-A3B-DFlash2-Q8_0, Laguna-XS-2.1-DFlash-ik_llama-Q8_0, qwen35moe-mtp). User note: “dspine dflash dspark mtp can be integrated or separate heads!”
+- [ ] Corrupt/incomplete GGUF (investigate): neutrino-2-draft.gguf (drafter), neutrino-2-packed.gguf, Qwen3.5-35B-A3B-UD-Q4_K_XL.gguf, DeepSeek-V4-Flash-0731-K160-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-imatrix.gguf.
+
 ## P2 - Veltra-inspired (only if measured/useful)
 - [x] Evaluate C API surface parity: Moksha has richer C ABI (open/plan/prefill/decode/sample/spec/batch/kv-autotune/early-exit/route-digest/trim/stats). Veltra has simpler C API (open/chat_tokens/generate-callback/reset + kernel selftest). Gap: Moksha lacks streaming callback convenience wrapper; Veltra lacks batch/plan/autotune controls. No code change now.
 - [x] Evaluate converter/pack tooling gaps: Moksha is GGUF-native (`moksha-pack` makes `.moksha.bp` sidecar; no HF->GGUF converter). Veltra uses HF/GGUF->VLT/LBT converters (`veltra convert`, python export scripts) and ships conversion UX. Gap: no in-repo HF conversion; users rely on external GGUF.
