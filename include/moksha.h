@@ -226,6 +226,8 @@ typedef struct moksha_stats {
     uint64_t ard_panels_omitted;
     uint64_t spec_verify_steps;
     uint64_t spec_accepted_tokens;
+    uint64_t spec_drafted_tokens;    // R28: total draft tokens proposed; accept_rate = accepted/drafted
+    uint64_t spec_nodraft_steps;     // decode steps where the drafter proposed nothing
     uint64_t drafter_segments_logged;
     uint64_t drafter_segments_dropped;
     uint64_t bitplane_plane0_reads;

@@ -4731,18 +4731,23 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
     // behaviour is byte-identical to before.
     const bool     streaming = dense_store_.enabled() ||
                                (hp_.is_moe() && !physical_store_.is_zero_copy_resident());
-    const bool     meter_allows = !streaming || spec_meter_allow_ != 0;
+    const bool     meter_allows = spec_meter_allow_ != 0;
     // While the meter is still gathering evidence, probe with the cheapest possible
     // batch (B=2, one draft). A full batch during warmup would risk the entire 1/B
     // loss before there is any evidence to justify it; at B=2 the worst case is the
     // 2x that a single wasted step can cost, and the evidence still arrives.
     uint32_t       k_probe = k_cap;
-    if (streaming && spec_meter_steps_ < kSpecMeterWarmup && k_probe > 1u) k_probe = 1u;
+    if (spec_meter_steps_ < kSpecMeterWarmup && k_probe > 1u) k_probe = 1u;
     const uint32_t n_draft = (cfg_.enable_speculative && k_probe > 0 && meter_allows)
                                  ? draft_tokens(input_token, k_probe, draft)
                                  : 0u;
 
-    stats_.spec_verify_steps++;
+    if (n_draft > 0) {
+        stats_.spec_verify_steps++;
+        stats_.spec_drafted_tokens += n_draft;
+    } else {
+        stats_.spec_nodraft_steps++;
+    }
 
     if (n_draft == 0) {
         if (has_nx && base_pos > 0) {
@@ -4972,7 +4977,16 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
     // the next batch from the EWMA and turn drafting off when that prediction cannot
     // beat B = 1. The warmup window exists because a meter that reacts to its first
     // rejected draft would never gather the evidence to turn itself back on.
-    if (streaming) {
+    //
+    // RESIDENT models are metered too (SHERLOCK-spec): the B=2 verify costs ~1.10x
+    // B=1 there (weights hot in cache, measured on Llama-3.2-1B Q8_0), so the
+    // break-even accept-per-draft is ~0.10 - drafting at 15% accept still wins but
+    // at <10% it loses. The streaming break-even (1.0) would shut drafting off far
+    // too aggressively here; only the threshold differs, the EWMA is identical.
+    {
+        // Streaming: 1.0 break-even (the batch pays for a whole weight pass).
+        // Resident: ~0.10 (the verify batch costs ~1.10x a single pass).
+        const uint32_t breakeven_q8 = streaming ? 256u : 26u;  // 8.8 fixed point
         if (spec_meter_steps_ < 0xFFFFu) ++spec_meter_steps_;
         const uint32_t acc_q8 = accepted_draft > 32u ? 32u * 256u : accepted_draft * 256u;
         spec_meter_accepted_q8_ -= spec_meter_accepted_q8_ / kSpecMeterWindow;
@@ -4983,7 +4997,7 @@ int32_t MokshaEngine::decode_speculative(int32_t input_token, const moksha_sampl
             const uint32_t pred_accepted_q8 = spec_meter_accepted_q8_;
             const uint32_t next_batch       = n_draft + 1u;  // what we would dispatch
             const uint32_t next_yield_q8    = pred_accepted_q8 + 256u;
-            spec_meter_allow_ = (next_yield_q8 * 1u >= next_batch * 256u) ? 1u : 0u;
+            spec_meter_allow_ = (next_yield_q8 * 1u >= next_batch * breakeven_q8) ? 1u : 0u;
         } else {
             spec_meter_allow_ = 1u;  // still gathering evidence
         }

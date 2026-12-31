@@ -859,7 +859,8 @@ int main(int argc, char** argv) {
         "  Static Arena    : %.2f MiB used / %.2f MiB cap (frozen hot-path)\n"
         "  MoE L/P Cache   : L hits %llu/%llu | P hits %llu, misses %llu | Cold I/O %.2f MiB\n"
         "  Bitplanes       : Plane-0 reads %llu | Plane-1 upgrades %llu\n"
-        "  Speculation     : %llu verify steps | %llu accepted tokens\n"
+        "  Speculation     : %llu verify steps | %llu accepted / %llu drafted tokens"
+        " (%.1f%% accept) | %llu no-draft steps\n"
         "  ARD v0.2 Panels : %llu / %llu superblocks omitted\n"
         "  Expert Policy   : leases reused %llu | heat-ranked victims %llu | "
         "admission bypass %llu | pins %llu\n"
@@ -883,6 +884,9 @@ int main(int argc, char** argv) {
         static_cast<unsigned long long>(st.bitplane_plane1_upgrades),
         static_cast<unsigned long long>(st.spec_verify_steps),
         static_cast<unsigned long long>(st.spec_accepted_tokens),
+        static_cast<unsigned long long>(st.spec_drafted_tokens),
+        st.spec_drafted_tokens ? 100.0 * double(st.spec_accepted_tokens) / double(st.spec_drafted_tokens) : 0.0,
+        static_cast<unsigned long long>(st.spec_nodraft_steps),
         static_cast<unsigned long long>(st.ard_panels_omitted),
         static_cast<unsigned long long>(st.ard_panels_total),
         static_cast<unsigned long long>(st.policy_lease_reuse),

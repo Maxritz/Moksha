@@ -104,7 +104,9 @@ void TelemetryLogger::log_summary_event(const moksha_stats_t& s) noexcept {
         "\"prefill_ms\":%.3f,\"decode_ms\":%.3f,\"logical_agree\":%.4f,\"physical_hit\":%.4f,"
         "\"cold_bytes_per_tok\":%.1f,\"io_stall_ms\":%.3f,\"ard_omitted\":%llu,"
         "\"bp_plane0_reads\":%llu,\"bp_plane1_upgrades\":%llu,"
-        "\"spec_steps\":%llu,\"spec_accepted\":%llu}\n",
+        "\"spec_steps\":%llu,\"spec_accepted\":%llu,"
+        "\"spec_drafted\":%llu,\"spec_nodraft_steps\":%llu,"
+        "\"spec_accept_rate\":%.4f}\n",
         static_cast<unsigned long long>(s.prefill_tokens),
         static_cast<unsigned long long>(s.decode_tokens),
         s.prefill_ms,
@@ -117,7 +119,12 @@ void TelemetryLogger::log_summary_event(const moksha_stats_t& s) noexcept {
         static_cast<unsigned long long>(s.bitplane_plane0_reads),
         static_cast<unsigned long long>(s.bitplane_plane1_upgrades),
         static_cast<unsigned long long>(s.spec_verify_steps),
-        static_cast<unsigned long long>(s.spec_accepted_tokens));
+        static_cast<unsigned long long>(s.spec_accepted_tokens),
+        static_cast<unsigned long long>(s.spec_drafted_tokens),
+        static_cast<unsigned long long>(s.spec_nodraft_steps),
+        s.spec_drafted_tokens
+            ? static_cast<double>(s.spec_accepted_tokens) / static_cast<double>(s.spec_drafted_tokens)
+            : 0.0);
     std::fflush(fp_);
 }
 
