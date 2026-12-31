@@ -246,6 +246,23 @@ Defaults (normative): `--threads=1` (unless case sets), `--warmup=2`, `--runs=10
 6. **Docs**: update `docs/USER_GUIDE.md` with “switch does X, default Y, use when Z” + example command.
 7. **Re-measure**: end-to-end before/after; keep fastest correct.
 
+## No band-aids (rewrite markers)
+
+When a case shows structural overhead/wrong design, mark it:
+
+```text
+BANDAID WONT BE OK. REWRITE THIS BIT.
+reason: <measured evidence>
+scope: <component/stage>
+replacement: <what the rewrite must provide>
+```
+
+Known rewrite candidates (evidence required before/after):
+- Tiny-Moe decode path: 7x overhead-dominated vs bytes/BW ceiling (dispatch/call/barrier overhead) — rewrite dispatch/exec path, not micro-tweaks.
+- IQ AVX2 kernels: prior attempt regressed (0.77x) — rewrite SIMD design, not buffer/hsum patch.
+- Vulkan quant path: F32-only/probe today — rewrite/add quantized kernel path, not glue.
+- Harness: currently scripts, not master line tester — build the harness as specified.
+
 ## Rule
 No component is "done" without: baseline harness + candidate harness + correctness + before/after numbers.
 
