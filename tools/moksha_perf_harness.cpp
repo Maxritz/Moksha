@@ -18,6 +18,7 @@ int main(int argc, char** argv) {
     std::string model, prompt = "Hello, how are you?";
     uint32_t threads = 4, ctx_len = 4096, n_prefill = 0, n_decode = 32;
     bool no_spec = true;
+    bool vulkan_uma = false;
     for (int i = 1; i < argc; ++i) {
         if (std::strcmp(argv[i], "--model") == 0 && i+1 < argc) model = argv[++i];
         else if (std::strcmp(argv[i], "--prompt") == 0 && i+1 < argc) prompt = argv[++i];
@@ -26,19 +27,21 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--prefill") == 0 && i+1 < argc) n_prefill = (uint32_t)std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--decode") == 0 && i+1 < argc) n_decode = (uint32_t)std::atoi(argv[++i]);
         else if (std::strcmp(argv[i], "--no-spec") == 0) no_spec = true;
+        else if (std::strcmp(argv[i], "--vulkan-uma") == 0) vulkan_uma = true;
         else if (std::strcmp(argv[i], "--help") == 0) { usage(); return 0; }
     }
     if (model.empty()) { usage(); return 2; }
 
     std::fprintf(stderr, "=== Moksha perf harness ===\n");
     std::fprintf(stderr, "model: %s\n", model.c_str());
-    std::fprintf(stderr, "threads=%u ctx=%u decode=%u no_spec=%d\n", threads, ctx_len, n_decode, (int)no_spec);
+    std::fprintf(stderr, "threads=%u ctx=%u decode=%u no_spec=%d vulkan_uma=%d\n", threads, ctx_len, n_decode, (int)no_spec, (int)vulkan_uma);
 
     moksha_config_t cfg{};
     moksha_default_config(&cfg);
     cfg.n_compute_threads = threads;
     cfg.max_seq_len = ctx_len;
     cfg.enable_speculative = no_spec ? false : true;
+    cfg.enable_vulkan_uma = vulkan_uma;
 
     uint64_t t0 = moksha::pal::monotonic_ns();
     moksha_mem_plan_t plan{};
