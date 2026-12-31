@@ -107,6 +107,83 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
     const __m256i low_mask = _mm256_set1_epi8(0x0F);
 
     // ------------------------------------------------------------------------
+    // IQ3_S: true AVX2 q8_K dot (from scratch, replaces the scalar-decode
+    // fallback). Grid indices and sign words are unpacked with plain byte
+    // loads (no type-punning, no cross-lane store/extract), then the dot
+    // runs on maddubs->madd. Lane integer math is exact and each 256-block
+    // result accumulates in double, so this stays bit-exact vs ref_scalar.
+    // Requires k % QK_K == 0 and x_q8k (same contract as the scalar q8_K
+    // path; block-exact-zero skipping is not applied, matching ref_scalar
+    // for IQ types).
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ3_S && x_q8k && (k % QK_K) == 0) {
+        static const uint8_t k_sign_sel[32] = {0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
+                                               2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3};
+        static const uint8_t k_sign_bit[32] = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128,
+                                               1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128};
+        const __m256i sign_sel  = _mm256_loadu_si256((const __m256i*)k_sign_sel);
+        const __m256i sign_bit  = _mm256_loadu_si256((const __m256i*)k_sign_bit);
+        const size_t nb = k / QK_K;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq3_s*>(w_base + r * row_bytes);
+            double sumf = 0.0;
+            for (size_t i = 0; i < nb; ++i) {
+                const float d = fp16_to_fp32(b[i].d) * x_q8k[i].d;
+                const uint8_t*  qs    = b[i].qs;
+                const uint8_t*  qh    = b[i].qh;
+                const uint8_t*  sp    = b[i].signs;
+                const int8_t*   q8    = x_q8k[i].qs;
+                __m256i sumi1 = _mm256_setzero_si256();
+                __m256i sumi2 = _mm256_setzero_si256();
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 2) {
+                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    // Grid index for lane m: qs[m] | ((qh << (8-m)) & 256)
+                    alignas(32) uint32_t ix[16];
+                    for (int m = 0; m < 8; ++m) {
+                        ix[m]   = (uint32_t)qs[m]     | (((uint32_t)qh[ib32+0] << (8 - m)) & 256u);
+                        ix[8+m] = (uint32_t)qs[8+m]   | (((uint32_t)qh[ib32+1] << (8 - m)) & 256u);
+                    }
+                    const __m256i q2_1 = _mm256_set_epi32((int)iq3s_grid[ix[ 7]], (int)iq3s_grid[ix[ 6]],
+                                                          (int)iq3s_grid[ix[ 5]], (int)iq3s_grid[ix[ 4]],
+                                                          (int)iq3s_grid[ix[ 3]], (int)iq3s_grid[ix[ 2]],
+                                                          (int)iq3s_grid[ix[ 1]], (int)iq3s_grid[ix[ 0]]);
+                    const __m256i q2_2 = _mm256_set_epi32((int)iq3s_grid[ix[15]], (int)iq3s_grid[ix[14]],
+                                                          (int)iq3s_grid[ix[13]], (int)iq3s_grid[ix[12]],
+                                                          (int)iq3s_grid[ix[11]], (int)iq3s_grid[ix[10]],
+                                                          (int)iq3s_grid[ix[ 9]], (int)iq3s_grid[ix[ 8]]);
+                    // Sign bits: byte p of group l is negative iff bit p of signs byte l is set.
+                    // Per 64-lane iteration (2 sub-blocks): aux1 packs sign bytes 0-3
+                    // (sub-block A), aux2 packs bytes 4-7 (sub-block B); byte k of the
+                    // 32-bit word feeds lanes 8k..8k+7 via the pshufb selector.
+                    __m256i aux = _mm256_set1_epi32((int)((uint32_t)sp[0] | ((uint32_t)sp[1] << 8) |
+                                                          ((uint32_t)sp[2] << 16) | ((uint32_t)sp[3] << 24)));
+                    aux = _mm256_and_si256(_mm256_shuffle_epi8(aux, sign_sel), sign_bit);
+                    const __m256i s2_1  = _mm256_cmpeq_epi8(aux, sign_bit);
+                    const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8_1), s2_1);
+                    aux = _mm256_set1_epi32((int)((uint32_t)sp[4] | ((uint32_t)sp[5] << 8) |
+                                                  ((uint32_t)sp[6] << 16) | ((uint32_t)sp[7] << 24)));
+                    aux = _mm256_and_si256(_mm256_shuffle_epi8(aux, sign_sel), sign_bit);
+                    const __m256i s2_2  = _mm256_cmpeq_epi8(aux, sign_bit);
+                    const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2);
+                    sp += 8;
+                    const __m256i dot1 = _mm256_maddubs_epi16(q2_1, q8s_1);
+                    const __m256i dot2 = _mm256_maddubs_epi16(q2_2, q8s_2);
+                    const short ls1 = (short)(2u * (uint32_t)(b[i].scales[ib32/2] & 0xf) + 1u);
+                    const short ls2 = (short)(2u * (uint32_t)(b[i].scales[ib32/2] >> 4) + 1u);
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls1)));
+                    sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls2)));
+                    qs += 16;
+                }
+                const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                sumf += (double)d * (double)hsum256_epi32(sum12);
+            }
+            y_out[r] = (float)sumf;
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
     // Fast 4-Row Simultaneous Q4_K Microkernel (4x L1D x_q8k reuse + F16C + 1x hadd/sb!)
     // ------------------------------------------------------------------------
     if (w_type == GgmlType::Q4_K && n_rows >= 4) {
