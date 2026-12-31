@@ -214,3 +214,54 @@ harness report --last
 
 ## Rule
 No component is "done" without: baseline harness + candidate harness + correctness + before/after numbers.
+
+
+## Coverage expansion (4% -> 99% target)
+
+### Case taxonomy (must cover all)
+- **Micro:** one op, one shape, fixed seed.
+- **Slice:** layer-slice / pipeline-slice (A->B, B->C, C->D).
+- **Model:** real GGUF prefill/decode.
+- **System:** server/streaming/batching/concurrency.
+- **Reference:** external runtime comparison (llama.cpp/veltra/vLLM/SGLang/other) as adapter.
+
+### Matrix dimensions
+- Quant: all GGUF quants (Q*, K-quants, IQ*, TQ*, PQ*, F16/F32/BF16).
+- Shape: small/medium/large; decode (M=1) + prefill (M>1).
+- Threads: 1/2/4/6/12/N; pinned/unpinned.
+- Cache state: cold/warm.
+- Layout: contiguous/strided/packed; alignment variants.
+- Backend impl: any registered adapter.
+- Model: tiny/small/medium/large; dense/MoE; supported archs.
+
+### Adapter ABI (agnostic)
+Each adapter declares:
+`	ext
+name, version, kind(cpu|gpu|accelerator|external)
+supports(stage, component, quant, layout)
+prepare(case) -> handle
+run(handle, inputs, outputs)
+get_stats(handle) -> JTAG records
+cleanup(handle)
+`
+No backend-specific logic in harness core.
+
+### Boundary contracts
+- Every stage declares input/output tensor format, dtype/quant, layout, alignment, ownership.
+- Harness validates contract before run.
+- Optional checksum/hash at each JTAG boundary.
+- Layout conversion allowed only as explicit measured stage.
+
+### Regression store
+- Baseline JSON per case (correctness + perf + env).
+- Compare against baseline; flag regression > threshold.
+- Store machine/profile metadata (CPU/GPU, driver, threads, build flags).
+
+### Failure taxonomy
+- BUILD_FAIL, LOAD_FAIL, VERIFY_FAIL, PERF_REGRESSION, TIMEOUT, OOM, UNSUPPORTED, NONDETERMINISTIC.
+
+### Report artifacts
+- report.json (machine-readable)
+- report.md (summary table)
+- raw JTAG logs
+- before/after diff
