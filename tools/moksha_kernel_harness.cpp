@@ -103,8 +103,20 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
     // PASS criterion: opt matches scalar (the authoritative correctness contract, same as gateA).
     // scalar-vs-f32-ref is informational (can differ when gemv uses quantized activations).
     const bool pass = (max_opt_scalar < 1e-3);
-    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g %s\n", tc.name, max_opt_scalar, max_scalar_ref, pass?"PASS":"FAIL");
-    return pass;
+
+    // -128 boundary / extreme activation parity test
+    std::vector<float> x_ext(k);
+    for (uint32_t i=0;i<k;i++) x_ext[i] = (i%2==0) ? -1.0f : 1.0f;
+    std::vector<moksha::block_q8_K> xq8k_e(q8k_n); std::vector<moksha::block_q8_0> xq80_e(q80_n);
+    if (q8k_n) scalar.quantize_q8_K(x_ext.data(), xq8k_e.data(), k, nullptr, nullptr);
+    if (q80_n) scalar.quantize_q8_0(x_ext.data(), xq80_e.data(), k, nullptr);
+    std::vector<float> ys_e(n_rows,0.0f), yo_e(n_rows,0.0f);
+    scalar.gemv_rows(tc.type, weights.data(), x_ext.data(), q8k_n?xq8k_e.data():nullptr, q80_n?xq80_e.data():nullptr, ys_e.data(), n_rows, k, 0, false);
+    opt.gemv_rows(tc.type, weights.data(), x_ext.data(), q8k_n?xq8k_e.data():nullptr, q80_n?xq80_e.data():nullptr, yo_e.data(), n_rows, k, 0, false);
+    double max_ext=0.0; for(uint32_t r=0;r<n_rows;r++){ double d=std::fabs((double)ys_e[r]-(double)yo_e[r]); if(d>max_ext) max_ext=d; }
+    const bool pass_ext = (max_ext < 1e-3);
+    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|ext-act|=%g %s\n", tc.name, max_opt_scalar, max_scalar_ref, max_ext, (pass&&pass_ext)?"PASS":"FAIL");
+    return pass && pass_ext;
 }
 
 static Result bench_one(const TypeCase& tc, const moksha::KernelTable& scalar, const moksha::KernelTable& opt,
@@ -223,6 +235,7 @@ static void bench_bw(uint32_t threads) {
 }
 
 static bool check_q8_clamp(const moksha::KernelTable& kt) {
+    // Extreme values must not produce -128 (dpbssd sign-wrap invariant)
     std::vector<float> x(256);
     for (int i=0;i<256;i++) x[i] = (i%2==0) ? -100000.0f : 100000.0f;
     std::vector<moksha::block_q8_0> q80(8);
@@ -231,7 +244,13 @@ static bool check_q8_clamp(const moksha::KernelTable& kt) {
     kt.quantize_q8_K(x.data(), q8k.data(), 256, nullptr, nullptr);
     for (int b=0;b<8;b++) for(int j=0;j<32;j++){ int v=(int)q80[b].qs[j]; if(v < -127 || v > 127){ std::printf("Q8_0 CLAMP FAIL v=%d\n",v); return false; } }
     for(int j=0;j<256;j++){ int v=(int)q8k[0].qs[j]; if(v < -127 || v > 127){ std::printf("Q8_K CLAMP FAIL v=%d\n",v); return false; } }
-    std::printf("q8_clamp: PASS (no -128 emitted)\n");
+    // Exact boundary case
+    for (int i=0;i<256;i++) x[i] = -1.0f;
+    kt.quantize_q8_0(x.data(), q80.data(), 256, nullptr);
+    kt.quantize_q8_K(x.data(), q8k.data(), 256, nullptr, nullptr);
+    for (int b=0;b<8;b++) for(int j=0;j<32;j++){ int v=(int)q80[b].qs[j]; if(v < -127 || v > 127){ std::printf("Q8_0 BOUNDARY FAIL v=%d\n",v); return false; } }
+    for(int j=0;j<256;j++){ int v=(int)q8k[0].qs[j]; if(v < -127 || v > 127){ std::printf("Q8_K BOUNDARY FAIL v=%d\n",v); return false; } }
+    std::printf("q8_clamp: PASS (no -128 emitted; extreme+boundary)\n");
     return true;
 }
 
