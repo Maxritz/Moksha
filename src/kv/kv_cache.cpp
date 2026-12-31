@@ -715,9 +715,13 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
         // Instrument only - the engine must never run with this set.
         static const int kAblate =
             std::getenv("MOKSHA_ATTN_ABLATE") ? std::atoi(std::getenv("MOKSHA_ATTN_ABLATE")) : 0;
+        // Ablate level 2 (MOKSHA_ATTN_ABLATE=2): force is_exact=false for
+        // every attend - measures the is_exact branch-flip share (the
+        // sink/local-ring/compressed pattern flips per position inside the
+        // local window, a per-attend mispredict candidate).
 
         auto attend_pos = [&](uint32_t t, bool not_first) noexcept {
-            const bool is_exact = self->use_exact_islands_ && (aslot >= 0) &&
+            const bool is_exact = (kAblate < 2) && self->use_exact_islands_ && (aslot >= 0) &&
                                   ((t < kExactSinkSlots) || ((c->seq_pos - t) < kExactLocalWindow));
             float score = 0.0f;
             const void* v_ptr = nullptr;
@@ -926,12 +930,14 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
         // SHERLOCK attn ablation (MOKSHA_ATTN_ABLATE=1): same instrument as
         // the single-token path above - constant score/weight removes the
         // softmax math cost; the delta vs un-ablated measures the
-        // exp+rescale share of attn_batch.
+        // exp+rescale share of attn_batch. Level 2 forces is_exact=false
+        // (measures the is_exact branch-flip share; see the single-token
+        // path for the full comment).
         static const int kAblate =
             std::getenv("MOKSHA_ATTN_ABLATE") ? std::atoi(std::getenv("MOKSHA_ATTN_ABLATE")) : 0;
 
         auto attend_pos = [&](uint32_t t, bool not_first) noexcept {
-            const bool is_exact = self->use_exact_islands_ && (aslot >= 0) &&
+            const bool is_exact = (kAblate < 2) && self->use_exact_islands_ && (aslot >= 0) &&
                                   ((t < kExactSinkSlots) || ((seq_pos - t) < kExactLocalWindow));
             float score = 0.0f;
             const void* v_ptr = nullptr;

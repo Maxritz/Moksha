@@ -1775,6 +1775,96 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     }
 
     // ------------------------------------------------------------------------
+    // Q3_K batch GEMM (prefill path). Was a per-token fallthrough to the
+    // LUT GEMV (gemv_lut_pshufb.cpp Q3_K): each token re-decoded the
+    // superblock's 8 three-bit weight planes (srl + and + cmpeq high-bit
+    // fold) and the 16 6-bit scales. Same decode-once structure as the
+    // Q4_K branch above: per (row, superblock) decode wu3[8] (2-bit plane
+    // | 4*high-bit, i.e. the value-4 bias folded in) and the per-pair
+    // scale broadcasts sv[8] ONCE, then per token only maddubs/madd/mullo.
+    // Bit-exactness contract vs the GEMV: per token the fp32 chain is
+    // total[t] += d * (float)(hsum(acc) - corr) per superblock, in the
+    // same block order, with acc reset per superblock (group-local
+    // accumulators - the Q5_K/Q6_K lesson) and the same idx order
+    // (chunk*4+shift, sb0 = 2*idx). corr = 4*(sc0*bsums0 + sc1*bsums1)
+    // exactly as the GEMV's isum_corr.
+    // A/B gate: MOKSHA_NO_Q3K_BATCH=1 disables THIS branch - the call then
+    // falls through to the per-token GEMV path (the "before").
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::Q3_K && x_q8k_batch != nullptr && !getenv("MOKSHA_NO_Q3K_BATCH")) {
+        const size_t nb     = k / 256;
+        const __m256i mask2 = _mm256_set1_epi8(0x03);
+        const __m256i val4  = _mm256_set1_epi8(4);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+
+        // Same 6-bit scale expansion as the GEMV's unpack_q3_sc.
+        auto unpack_q3_sc_local = [](const uint8_t scales[12], int8_t out_sc[16]) noexcept {
+            for (int j = 0; j < 8; ++j) {
+                const uint8_t lo0 = scales[j] & 0x0F;
+                const uint8_t lo1 = scales[j] >> 4;
+                const uint8_t hi0 = (scales[8 + (j % 4)] >> (2 * (j / 4))) & 3;
+                const uint8_t hi1 = (scales[8 + (j % 4)] >> (2 * (j / 4 + 2))) & 3;
+                out_sc[j]     = static_cast<int8_t>((lo0 | (hi0 << 4)) - 32);
+                out_sc[j + 8] = static_cast<int8_t>((lo1 | (hi1 << 4)) - 32);
+            }
+        };
+
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* wb = reinterpret_cast<const block_q3_K*>(w_base + r * row_bytes);
+            for (size_t t = 0; t < batch_m; ++t) {
+                y_batch[t * y_stride + r] = 0.0f;
+            }
+
+            for (size_t sb = 0; sb < nb; ++sb) {
+                if (sb + 2 < nb) {
+                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 1].qs), _MM_HINT_T0);
+                    _mm_prefetch(reinterpret_cast<const char*>(wb[sb + 2].qs), _MM_HINT_T0);
+                }
+                // Decode this superblock's weight planes + scales ONCE.
+                const float d = fp16_to_fp32(wb[sb].d);
+                int8_t sc[16];
+                unpack_q3_sc_local(wb[sb].scales, sc);
+                const __m256i hmv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[sb].hmask));
+                __m256i wu3[8];
+                __m256i sv[8];
+                for (int idx = 0; idx < 8; ++idx) {
+                    const int chunk = idx / 4;
+                    const int shift = idx % 4;
+                    const __m256i qp   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[sb].qs + chunk * 32));
+                    const __m256i hbit = _mm256_set1_epi8(static_cast<char>(1u << (chunk * 4 + shift)));
+                    const __m256i hi   = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hmv, hbit), hbit), val4);
+                    wu3[idx] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qp, 2 * shift), mask2), hi);
+                    const int sb0 = 2 * idx;
+                    // set_epi32 puts the FIRST arg in the HIGHEST lane: lanes
+                    // 0-3 = sc0 (first 16 weights), lanes 4-7 = sc1.
+                    sv[idx] = _mm256_set_epi32(sc[sb0 + 1], sc[sb0 + 1], sc[sb0 + 1], sc[sb0 + 1],
+                                               sc[sb0],     sc[sb0],     sc[sb0],     sc[sb0]);
+                }
+
+                for (size_t t = 0; t < batch_m; ++t) {
+                    if (sb < 64 && zero_masks && ((zero_masks[t] >> sb) & 1ULL)) continue;
+                    const block_q8_K& xb = x_q8k_batch[t * q8k_stride + sb];
+                    __m256i acc = _mm256_setzero_si256();
+                    int32_t corr = 0;
+                    for (int idx = 0; idx < 8; ++idx) {
+                        const __m256i xv  = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs + (2 * idx) * 16));
+                        const __m256i p32 = _mm256_madd_epi16(_mm256_maddubs_epi16(wu3[idx], xv), ones16);
+                        acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(p32, sv[idx]));
+                        corr += 4 * (sc[2 * idx] * (int)xb.bsums[2 * idx] +
+                                     sc[2 * idx + 1] * (int)xb.bsums[2 * idx + 1]);
+                    }
+                    // GEMV order: d_full = dw * xb.d FIRST (fp32), then
+                    // total += d_full * (float)(hsum - corr), per block.
+                    const float d_full = d * xb.d;
+                    y_batch[t * y_stride + r] +=
+                        d_full * static_cast<float>(hsum256_epi32(acc) - corr);
+                }
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
     // IQ3_S batch GEMM (prefill path). The GEMV IQ3_S kernel above spends
     // most of its work on ROW data: 9-bit grid-index assembly + 512-entry
     // iq3s_grid gather + sign expansion. In the batch path that work is
