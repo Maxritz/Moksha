@@ -358,24 +358,47 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
             const __m128i lo_mask = _mm_set1_epi8(0x0F);
             float sum_s = 0.0f;
             size_t b = 0;
-            // 2-block unrolled, interleaved loads/compute to dual-issue on Zen3
-            for (; b + 2 <= nb; b += 2) {
+            // 4-block unrolled, interleaved to keep Zen3 dual 256-bit SIMD pipes busy
+            for (; b + 4 <= nb; b += 4) {
                 if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
-                const float d0 = fp16_to_fp32(wb[b].d) * fp16_to_fp32(x_q80[b].d);
+                const float d0 = fp16_to_fp32(wb[b+0].d) * fp16_to_fp32(x_q80[b+0].d);
                 const float d1 = fp16_to_fp32(wb[b+1].d) * fp16_to_fp32(x_q80[b+1].d);
-                const __m128i q16_0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b].qs));
+                const float d2 = fp16_to_fp32(wb[b+2].d) * fp16_to_fp32(x_q80[b+2].d);
+                const float d3 = fp16_to_fp32(wb[b+3].d) * fp16_to_fp32(x_q80[b+3].d);
+
+                const __m128i q16_0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b+0].qs));
                 const __m128i q16_1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b+1].qs));
-                const __m256i xv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
+                const __m128i q16_2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b+2].qs));
+                const __m128i q16_3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb[b+3].qs));
+
+                const __m256i xv0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b+0].qs));
                 const __m256i xv1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b+1].qs));
+                const __m256i xv2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b+2].qs));
+                const __m256i xv3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b+3].qs));
+
                 const __m256i w0 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q16_0, 4), lo_mask), _mm_and_si128(q16_0, lo_mask));
                 const __m256i w1 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q16_1, 4), lo_mask), _mm_and_si128(q16_1, lo_mask));
+                const __m256i w2 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q16_2, 4), lo_mask), _mm_and_si128(q16_2, lo_mask));
+                const __m256i w3 = _mm256_set_m128i(_mm_and_si128(_mm_srli_epi16(q16_3, 4), lo_mask), _mm_and_si128(q16_3, lo_mask));
+
                 const __m256i ud0 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w0, xv0);
-                const __m256i xs0 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), ones8, xv0);
                 const __m256i ud1 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w1, xv1);
+                const __m256i xs0 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), ones8, xv0);
                 const __m256i xs1 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), ones8, xv1);
+                const __m256i ud2 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w2, xv2);
+                const __m256i ud3 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w3, xv3);
+                const __m256i xs2 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), ones8, xv2);
+                const __m256i xs3 = avx2_dpbusd_u6_s8(_mm256_setzero_si256(), ones8, xv3);
+
                 const __m256i dot0 = _mm256_sub_epi32(ud0, _mm256_slli_epi32(xs0, 3));
                 const __m256i dot1 = _mm256_sub_epi32(ud1, _mm256_slli_epi32(xs1, 3));
-                sum_s += d0 * (float)hsum256_epi32(dot0) + d1 * (float)hsum256_epi32(dot1);
+                const __m256i dot2 = _mm256_sub_epi32(ud2, _mm256_slli_epi32(xs2, 3));
+                const __m256i dot3 = _mm256_sub_epi32(ud3, _mm256_slli_epi32(xs3, 3));
+
+                sum_s += d0 * (float)hsum256_epi32(dot0);
+                sum_s += d1 * (float)hsum256_epi32(dot1);
+                sum_s += d2 * (float)hsum256_epi32(dot2);
+                sum_s += d3 * (float)hsum256_epi32(dot3);
             }
             for (; b < nb; ++b) {
                 if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
