@@ -3,6 +3,9 @@
 **Primary TODO (piece-by-piece, Doxygen-style audit):** `docs/COMPONENT_AUDIT.md`  
 Each component is an absolute piece with a harness/test measuring time, bytes, throughput, calls/streams, correctness. No component is "done" without a harness number.
 
+## Scope (all pieces)
+Every model type, every quant format, speculation/draft quantization, tokenizer, KV, attention, MoE/dense FFN, sampler, loader, server — CPU then GPU Vulkan for each component. Piece by piece.
+
 ## Workflow (per component, in order)
 1. CPU: implement/reference-compare, harness (time/bytes/throughput/calls/streams), correctness.
 2. GPU Vulkan: same component, harness, correctness vs CPU.
