@@ -481,3 +481,32 @@ MiniCPM A/B: 66.4 -> 67.7 tok/s (+1.9%), text coherent again.
 LESSON (rule 10): every batch kernel needs a B>1 batch-vs-gemv parity gate
 IN THE HARNESS, not just B=1. The B=1 check routes to gemv and cannot see
 the batch branch at all.
+
+### 14.9 ffn sub-phase timers + Q6_K decode-hoist (2027-01-01)
+
+Extended SHERLOCK-PF with ffn sub-phases: { gate_up | mid_q | down }
+(engine.cpp EnginePhaseTimer: pf_ffn_gu_ns / pf_ffn_midq_ns / pf_ffn_dn_ns,
+printed inside the ffn_gemm line).
+
+Evidence (MiniCPM5-2B Q4_K_M, 256-tok prefill, MOKSHA_TRACE=1):
+- ffn 2620 ms = gate_up 1365 | mid_q 24.4 | down 1255. The hypothesized
+  ~1 s of non-GEMM ffn cost (norms/quantize/glue) is REFUTED: mid_q is
+  0.7% of prefill. ffn is ~100% GEMM.
+- Engine-vs-probe rates: gate_up (2x Q5_K 6144x2048) ~434 GF/s aggregate
+  vs probe 485 (67 MB weights, beyond L3 - probe is honest); down
+  (Q6_K 2048x6144) 223 vs probe 281. The engine runs the same kernels at
+  85-90% of probe rate (weights cold from RAM each layer) - there is NO
+  hidden non-GEMM ffn cost and NO missing batch branch.
+- Real gap fixed: v3 Q6_K batch branch decoded w1..w4 INSIDE the
+  per-token loop. Hoisted above the token loop (commit b365b2d):
+  kernel B=32 281 -> 299 GF; E2E down sub-phase 1255 -> 1132/1135 ms,
+  prefill 60.3 -> 63.7/68.8 tok/s across two runs.
+- All gates: B=8 batch-vs-gemv [OK], selfcheck ALL PASS, gateA PASS,
+  test_iq ALL PASS, 44/44 ctest; MiniCPM CLI text coherent.
+
+Where MiniCPM prefill seconds now go (68.8 tok/s run): ffn 70.9%
+(GEMM-bound, kernels at 85-90% of their measured ceiling), attn 11%,
+qkv 9%, wo 7%, prep 1.5%. The next ffn win would have to come from the
+kernels themselves (Q5_K gate_up 485 GF is 87% of the Q4_K rate on the
+same shape - the 5th unpack bit plane is the measured cost), or from
+overlapping weight streaming with compute.
