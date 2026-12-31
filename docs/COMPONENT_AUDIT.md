@@ -227,3 +227,21 @@ Bugs found in old code and fixed during the campaign (mandate: rewrite, not patc
 
 Correctness anchors all green at each landing: `test_iq_kernels` (in ctest),
 `test_gateA_kernels`, `moksha-kernel-harness --selfcheck` ALL PASS.
+
+### 14.2 Independent O0 oracle (HARNESS_SPEC R4 / rule 4, 2026-12-31)
+
+The selfcheck previously anchored IQ dots only to the scalar path (O1) — an
+error shared by both impls would be invisible (`UNVERIFIED_REFERENCE`). Added
+`o0_oracle_dot` in `tools/moksha_kernel_harness.cpp`: a float64/long-double
+dequant+dot written directly from the block layouts, sharing no code with
+either GEMV path, consuming the same q8_K activations the kernels consume.
+The selfcheck now reports `max|opt-O0|` and `max|scalar-O0|` per type.
+
+Final verdict (rows=256, k=4096): all 9 IQ types match the independent O0
+oracle to float-ULP level (max 1.5e-05). IQ4_NL/IQ4_XS: exactly 0.
+
+Oracle bugs found and fixed while building it (recorded so they are not
+repeated): IQ2_XXS aux32 read at stride 4 instead of 8 bytes; IQ3_XXS missing
+`qs` advance across sub-blocks and 0.25 instead of the GGML dequant factor
+0.5 (the dot kernel's 0.25 factor is the dequant factor 0.5 halved by q8_K
+activation quantization — these must not be conflated).
