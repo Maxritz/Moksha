@@ -6,9 +6,9 @@ Each component is an absolute piece with a harness/test measuring time, bytes, t
 ## Scope (all pieces)
 Every model type, every quant format, speculation/draft quantization, tokenizer, KV, attention, MoE/dense FFN, sampler, loader, server — CPU then GPU Vulkan for each component. Piece by piece.
 
-## Workflow (per component, in order)
-1. CPU: implement/reference-compare, harness (time/bytes/throughput/calls/streams), correctness.
-2. GPU Vulkan: same component, harness, correctness vs CPU.
+## Workflow (per component, agnostic)
+1. Baseline impl: implement/reference-compare, harness (time/bytes/throughput/calls/streams), correctness.
+2. Candidate impl(s): same component/stage contract, any backend, harness, correctness vs baseline.
 3. Record before/after, keep fastest correct.
 4. Next component.
 

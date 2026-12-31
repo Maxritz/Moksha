@@ -2,11 +2,12 @@
 
 ## Purpose
 A single master harness that tests the whole inference pipeline piece by piece.
-At every stage we can load/swap a component implementation, run it with existing upstream/downstream pieces, and measure correctness + performance.
+It is **backend-agnostic**: any implementation (CPU SIMD variant, GPU API, accelerator, reference, external runtime) is a "piece" that plugs into the same stage contract.
+At every stage we can load/swap a piece, run it with existing upstream/downstream pieces, and measure correctness + performance.
 
 Goal: know exactly which piece is slow/broken before moving on.
 
-## Design (pluggable line tester)
+## Design (pluggable line tester, agnostic)
 
 Pipeline (A -> B -> C -> D -> E):
 
@@ -19,10 +20,10 @@ Pipeline (A -> B -> C -> D -> E):
 Each stage has:
 - **Input contract** (what it consumes)
 - **Output contract** (what it produces)
-- **Reference implementation** (known-correct: scalar/ref or llama.cpp reference)
-- **Candidate implementations** (scalar, AVX2, AVX-VNNI, NEON, Vulkan, AVX-512, OpenVINO, etc.)
+- **Reference implementation** (known-correct baseline for that stage)
+- **Candidate implementations** (any backend/impl; examples: scalar, SIMD, GPU, accelerator, external runtime — not limited to any one)
 - **Harness case** (fixed inputs/seeds/model slice)
-- **JTAG/probe points** (named measurement points)
+- **JTAG/probe points** (named measurement points, backend-agnostic)
 
 ## Piece interface
 
@@ -33,9 +34,9 @@ moksha-harness --stage C --component gemv --quant q4_k --impl avx2 --baseline sc
 Rules:
 - Same input -> compare output to reference/baseline.
 - Same input -> measure perf.
-- CPU first, then Vulkan for the same component, then next component.
-- New backend (AVX-512/OpenVINO/etc.) is added as another `impl` for the same stage; no pipeline rewrite.
+- Any backend can be plugged in as `impl=<name>`; no pipeline rewrite.
 - Candidate runs with existing upstream/downstream pieces: `A(existing) -> B(existing) -> C(new) -> D(existing)`.
+- Workflow is per component: baseline impl -> candidate impl(s) -> keep fastest correct -> next component. (CPU/GPU/other are just impl names.)
 
 ## Required metrics (every run)
 

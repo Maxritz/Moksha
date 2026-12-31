@@ -10,8 +10,8 @@ Status legend: `[ ]` not measured, `[~]` partial, `[x]` measured with evidence.
 
 ---
 
-## Workflow
-For each component: **CPU first** (implement/compare, harness, correctness) -> **GPU Vulkan second** (same component, harness, correctness vs CPU) -> record before/after -> next component.
+## Workflow (agnostic)
+For each component: **baseline impl** (harness + correctness) -> **candidate impl(s)** (same contract, any backend) -> record before/after -> keep fastest correct -> next component.
 
 ## 0. Harness/trace infrastructure (must exist before optimization)
 
