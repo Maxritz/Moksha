@@ -247,6 +247,11 @@ Rules:
 - No candidate is “done” until harness correctness + perf numbers exist.
 - External refs (llama.cpp, veltra, vLLM, SGLang, basalt, magnitude, strata, etc.) are compared through the same contract.
 
+## Engine completeness map (all items are harness concerns)
+
+All engine-building items must map to a stage/case: hardware/runtime/SDK discovery, model ingest/load, tokenizer/prompt, numerics/kernels, execution (embed/KV/attn/FFN/MoE/logits/decode), speculative decode, runtime/scheduling/memory, backends/transfers/fallbacks, server/API, correctness/observability, perf/regression, build/packaging.
+No engine item exists outside the harness; if it exists, it has a case.
+
 ## Coverage expansion (4% -> 99% target)
 
 ### Case taxonomy (must cover all)
@@ -435,6 +440,15 @@ harness_runs/<timestamp>_<case_id>/
 - VERIFY_FAIL takes precedence.
 
 ## Flow contract (normative, end-to-end)
+
+### 0) Requirement-driven discovery (required, first)
+- Start from case/impl **requirements** (needs CPU ISA? GPU API? SDK? runtime? model file? threads?).
+- Query hardware/environment/SDK/runtime based on those requirements: OS/arch, CPU model/cores/NUMA/caches, RAM, GPU(s)/VRAM/driver, installed SDKs/runtimes (Vulkan/CUDA/HIP/OpenCL/oneAPI/OpenVINO/etc.), toolchains, libs, build flags, git commit.
+- Query capabilities/features ("what this hardware can do"): ISA/features, memory bandwidth, compute APIs, tensor/matrix features, device limits.
+- Emit capability report: required vs available vs missing; supported/unsupported impls and why.
+- Record as `env.json`; every report references it (`machine_id` derived from profile).
+- Adapter selection uses this profile but must record why selected/skipped.
+- JTAG: `J-HW` with requirements, inventory, capabilities, missing deps, and probe time.
 
 ### 1) Case resolution
 - `harness show/run` loads `case.json` (or built-in case generator).
