@@ -673,6 +673,46 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
         return MOKSHA_ERR_BAD_GGUF;
     }
 
+    // Ternary block-scale validation: every TQ1_0/TQ2_0 block scale must be
+    // finite and non-negative. A corrupt converter emits NaN block d fields
+    // (measured: all three qwen-tq1* files carry ~14998/257688 sampled NaN
+    // scales, which silently poisoned every output into garbage text). A
+    // load-time scan turns that into a loud refusal. FP16 NaN bit pattern
+    // (exponent all-ones, mantissa != 0) checked per 2-byte block header.
+    {
+        uint32_t tq_tensors = 0, tq_bad = 0;
+        for (uint32_t i = 0; i < gguf_.n_tensors(); ++i) {
+            const GgufTensorInfo& ti = gguf_.tensors()[i];
+            if (ti.type != GgmlType::TQ1_0 && ti.type != GgmlType::TQ2_0) continue;
+            ++tq_tensors;
+            // block sizes: TQ1_0 = 54 B/256 elems, TQ2_0 = 66 B/256 elems
+            const uint32_t bsz  = (ti.type == GgmlType::TQ1_0) ? 54u : 66u;
+            const uint64_t n_el = ti.ne[0] * ti.ne[1] * ti.ne[2] * ti.ne[3];
+            const uint64_t nb   = n_el / 256;
+            const uint64_t step = (nb > 65536) ? (nb / 65536 + 1) : 1;
+            // mmap fast path when available; else read through the handle.
+            const uint8_t* base = static_cast<const uint8_t*>(gguf_.file().mapped_base);
+            for (uint64_t b = 0; b < nb; b += step) {
+                const uint64_t off = ti.abs_offset + b * bsz;
+                uint16_t raw = 0;
+                if (base) {
+                    std::memcpy(&raw, base + off, sizeof(raw));
+                } else {
+                    if (!pal::file_pread_sync(&gguf_.file(), &raw, sizeof(raw), off, false)) { raw = 0; }
+                }
+                // finite and non-negative fp16: exponent 0x1F is Inf/NaN.
+                if ((raw & 0x7C00u) == 0x7C00u) { ++tq_bad; }
+            }
+        }
+        if (tq_bad > 0) {
+            std::snprintf(last_err_, sizeof(last_err_),
+                          "Corrupt ternary weights: %llu non-finite TQ1_0/TQ2_0 block scales "
+                          "(NaN/Inf) across %u tensors - file was mis-converted",
+                          static_cast<unsigned long long>(tq_bad), tq_tensors);
+            return MOKSHA_ERR_BAD_GGUF;
+        }
+    }
+
     bool stream_dense_mask[DensePingPongStore::kMaxLayers]{};
     if (dplan.active) {
         for (uint32_t l = 0; l < hp_.n_layers && l < DensePingPongStore::kMaxLayers; ++l) {
