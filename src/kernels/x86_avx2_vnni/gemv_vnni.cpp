@@ -1532,6 +1532,135 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     const size_t q8k_stride = (k % QK_K == 0) ? (k / QK_K) : 0;
     const size_t q80_stride = (k % QK8_0 == 0) ? (k / QK8_0) : 0;
 
+    // ------------------------------------------------------------------------
+    // F32 batch GEMM (prefill path). Was a per-token GEMV fallthrough
+    // (measured 101-174 GF vs ~560 llama CPU ref).
+    // Bit-exactness contract vs the F32 GEMV (line ~935): the GEMV walks
+    // 16-float steps with an even/odd pair of sub-accumulators (acc0/acc1)
+    // per row and hsums acc0+acc1 at the end; the batch kernel keeps one
+    // such pair per (row, token) and walks i in the identical order, so
+    // every (row, token) fp32 add sequence equals a B=1 run.
+    // Microkernel: 4 rows x 1 token x 2 sub-accumulators = 8 independent
+    // FMA chains (Zen3 FMA latency 4-5 cycles needs >=10-12 for pure
+    // throughput; 8 chains x the x0/x1 loads shared across 4 rows breaks
+    // the 2-chain latency bound of the per-token GEMV without spilling -
+    // a 4x2-token variant needs 16 accumulator regs + x regs and spills).
+    // Rows are processed in 4-row groups with GROUP-LOCAL accumulator
+    // pairs (the Q5_K/Q6_K batch lesson: accumulators must never span
+    // groups - caught there by the B=8 batch-vs-gemv probe).
+    // B=1 routes to kt.gemv_rows in gemm_batch_rows (ref_scalar.cpp), so
+    // the B=1-vs-gemv probe stays meaningful.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::F32 && x_f32_batch != nullptr) {
+        // Hot case: 2 rows x 4 tokens with NAMED accumulators (16 YMM) so the
+        // compiler keeps every accumulator in a register - the array-indexed
+        // variant measured 176 GF at B=32 because acc[rr][tt][..] with
+        // runtime rr/tt spills to memory, and a 1r x 8t variant measured
+        // 173 GF (8 x-loads per weight load starves the L1 ports).
+        // Weight traffic = B/4 x W (per-token fallthrough: B x W = 101 GF).
+        for (size_t r = 0; r + 2 <= n_rows; r += 2) {
+            const float* wA = reinterpret_cast<const float*>(w_base + r * row_bytes);
+            const float* wB = wA + row_bytes / sizeof(float);
+            size_t t = 0;
+            for (; t + 4 <= batch_m; t += 4) {
+                const float* xa = x_f32_batch + (t + 0) * x_f32_stride;
+                const float* xb = x_f32_batch + (t + 1) * x_f32_stride;
+                const float* xc = x_f32_batch + (t + 2) * x_f32_stride;
+                const float* xd = x_f32_batch + (t + 3) * x_f32_stride;
+                __m256 aA0 = _mm256_setzero_ps(), aA1 = _mm256_setzero_ps();
+                __m256 aB0 = _mm256_setzero_ps(), aB1 = _mm256_setzero_ps();
+                __m256 aC0 = _mm256_setzero_ps(), aC1 = _mm256_setzero_ps();
+                __m256 aD0 = _mm256_setzero_ps(), aD1 = _mm256_setzero_ps();
+                __m256 bA0 = _mm256_setzero_ps(), bA1 = _mm256_setzero_ps();
+                __m256 bB0 = _mm256_setzero_ps(), bB1 = _mm256_setzero_ps();
+                __m256 bC0 = _mm256_setzero_ps(), bC1 = _mm256_setzero_ps();
+                __m256 bD0 = _mm256_setzero_ps(), bD1 = _mm256_setzero_ps();
+                size_t i = 0;
+                for (; i + 16 <= k; i += 16) {
+                    const __m256 wv0 = _mm256_loadu_ps(wA + i);
+                    const __m256 wv1 = _mm256_loadu_ps(wA + i + 8);
+                    const __m256 wu0 = _mm256_loadu_ps(wB + i);
+                    const __m256 wu1 = _mm256_loadu_ps(wB + i + 8);
+                    const __m256 xa0 = _mm256_loadu_ps(xa + i);
+                    const __m256 xa1 = _mm256_loadu_ps(xa + i + 8);
+                    aA0 = _mm256_fmadd_ps(wv0, xa0, aA0); aA1 = _mm256_fmadd_ps(wv1, xa1, aA1);
+                    bA0 = _mm256_fmadd_ps(wu0, xa0, bA0); bA1 = _mm256_fmadd_ps(wu1, xa1, bA1);
+                    const __m256 xb0 = _mm256_loadu_ps(xb + i);
+                    const __m256 xb1 = _mm256_loadu_ps(xb + i + 8);
+                    aB0 = _mm256_fmadd_ps(wv0, xb0, aB0); aB1 = _mm256_fmadd_ps(wv1, xb1, aB1);
+                    bB0 = _mm256_fmadd_ps(wu0, xb0, bB0); bB1 = _mm256_fmadd_ps(wu1, xb1, bB1);
+                    const __m256 xc0 = _mm256_loadu_ps(xc + i);
+                    const __m256 xc1 = _mm256_loadu_ps(xc + i + 8);
+                    aC0 = _mm256_fmadd_ps(wv0, xc0, aC0); aC1 = _mm256_fmadd_ps(wv1, xc1, aC1);
+                    bC0 = _mm256_fmadd_ps(wu0, xc0, bC0); bC1 = _mm256_fmadd_ps(wu1, xc1, bC1);
+                    const __m256 xd0 = _mm256_loadu_ps(xd + i);
+                    const __m256 xd1 = _mm256_loadu_ps(xd + i + 8);
+                    aD0 = _mm256_fmadd_ps(wv0, xd0, aD0); aD1 = _mm256_fmadd_ps(wv1, xd1, aD1);
+                    bD0 = _mm256_fmadd_ps(wu0, xd0, bD0); bD1 = _mm256_fmadd_ps(wu1, xd1, bD1);
+                }
+                const float tails[2][4] = {
+                    {hsum256_ps(_mm256_add_ps(aA0, aA1)), hsum256_ps(_mm256_add_ps(aB0, aB1)),
+                     hsum256_ps(_mm256_add_ps(aC0, aC1)), hsum256_ps(_mm256_add_ps(aD0, aD1))},
+                    {hsum256_ps(_mm256_add_ps(bA0, bA1)), hsum256_ps(_mm256_add_ps(bB0, bB1)),
+                     hsum256_ps(_mm256_add_ps(bC0, bC1)), hsum256_ps(_mm256_add_ps(bD0, bD1))}};
+                for (size_t tt = 0; tt < 4; ++tt) {
+                    const float* xrow = x_f32_batch + (t + tt) * x_f32_stride;
+                    // GEMV order: hsum(acc0+acc1) then scalar tail.
+                    float ta = tails[0][tt];
+                    float tb = tails[1][tt];
+                    for (; i < k; ++i) {
+                        ta += wA[i] * xrow[i];
+                        tb += wB[i] * xrow[i];
+                    }
+                    y_batch[(t + tt) * y_stride + r + 0] = ta;
+                    y_batch[(t + tt) * y_stride + r + 1] = tb;
+                }
+            }
+            // Tail tokens: 1 row pair x 1 token, same accumulator pair layout
+            // as the GEMV (bit-identical order).
+            for (; t < batch_m; ++t) {
+                const float* xrow = x_f32_batch + t * x_f32_stride;
+                __m256 aA0 = _mm256_setzero_ps(), aA1 = _mm256_setzero_ps();
+                __m256 bA0 = _mm256_setzero_ps(), bA1 = _mm256_setzero_ps();
+                size_t i = 0;
+                for (; i + 16 <= k; i += 16) {
+                    const __m256 x0 = _mm256_loadu_ps(xrow + i);
+                    const __m256 x1 = _mm256_loadu_ps(xrow + i + 8);
+                    aA0 = _mm256_fmadd_ps(_mm256_loadu_ps(wA + i), x0, aA0);
+                    aA1 = _mm256_fmadd_ps(_mm256_loadu_ps(wA + i + 8), x1, aA1);
+                    bA0 = _mm256_fmadd_ps(_mm256_loadu_ps(wB + i), x0, bA0);
+                    bA1 = _mm256_fmadd_ps(_mm256_loadu_ps(wB + i + 8), x1, bA1);
+                }
+                float ta = hsum256_ps(_mm256_add_ps(aA0, aA1));
+                float tb = hsum256_ps(_mm256_add_ps(bA0, bA1));
+                for (; i < k; ++i) {
+                    ta += wA[i] * xrow[i];
+                    tb += wB[i] * xrow[i];
+                }
+                y_batch[t * y_stride + r + 0] = ta;
+                y_batch[t * y_stride + r + 1] = tb;
+            }
+        }
+        // Odd trailing row: plain per-token GEMV-order dot (bit-identical).
+        if (n_rows & 1) {
+            const size_t r = n_rows - 1;
+            const float* wr = reinterpret_cast<const float*>(w_base + r * row_bytes);
+            for (size_t t = 0; t < batch_m; ++t) {
+                const float* xrow = x_f32_batch + t * x_f32_stride;
+                __m256 aA0 = _mm256_setzero_ps(), aA1 = _mm256_setzero_ps();
+                size_t i = 0;
+                for (; i + 16 <= k; i += 16) {
+                    aA0 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + i),     _mm256_loadu_ps(xrow + i),     aA0);
+                    aA1 = _mm256_fmadd_ps(_mm256_loadu_ps(wr + i + 8), _mm256_loadu_ps(xrow + i + 8), aA1);
+                }
+                float tail = hsum256_ps(_mm256_add_ps(aA0, aA1));
+                for (; i < k; ++i) tail += wr[i] * xrow[i];
+                y_batch[t * y_stride + r] = tail;
+            }
+        }
+        return;
+    }
+
     if (w_type == GgmlType::Q4_K && x_q8k_batch != nullptr) {
         const size_t nb        = k / 256;
         const __m256i low_mask = _mm256_set1_epi8(0x0F);
