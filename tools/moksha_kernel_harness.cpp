@@ -3,6 +3,7 @@
 #include "src/kernels/dispatch.h"
 #include "src/pal/pal.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -158,26 +159,31 @@ static Result bench_one(const TypeCase& tc, const moksha::KernelTable& scalar, c
     }
     r.max_abs_diff = maxd;
 
-    // scalar timing
-    uint64_t t0 = moksha::pal::monotonic_ns();
-    for (uint32_t it = 0; it < iters; ++it) {
-        scalar.gemv_rows(tc.type, weights.data(), x.data(), q8k_n ? xq8k.data() : nullptr, q80_n ? xq80.data() : nullptr,
-                         y_scalar.data(), n_rows, k, 0, false);
+    // interleaved paired timing (A,B,A,B...) to reduce drift; report median
+    const uint32_t pairs = 7;
+    const uint32_t inner = (iters + pairs - 1) / pairs;
+    std::vector<double> scalar_gbps; std::vector<double> opt_gbps;
+    scalar_gbps.reserve(pairs); opt_gbps.reserve(pairs);
+    const double bytes_per = (double)row_bytes * (double)n_rows * (double)inner;
+    for (uint32_t p = 0; p < pairs; ++p) {
+        uint64_t t0 = moksha::pal::monotonic_ns();
+        for (uint32_t it = 0; it < inner; ++it) {
+            scalar.gemv_rows(tc.type, weights.data(), x.data(), q8k_n ? xq8k.data() : nullptr, q80_n ? xq80.data() : nullptr,
+                             y_scalar.data(), n_rows, k, 0, false);
+        }
+        uint64_t t1 = moksha::pal::monotonic_ns();
+        uint64_t t2 = moksha::pal::monotonic_ns();
+        for (uint32_t it = 0; it < inner; ++it) {
+            opt.gemv_rows(tc.type, weights.data(), x.data(), q8k_n ? xq8k.data() : nullptr, q80_n ? xq80.data() : nullptr,
+                          y_opt.data(), n_rows, k, 0, false);
+        }
+        uint64_t t3 = moksha::pal::monotonic_ns();
+        scalar_gbps.push_back(bytes_per / ((double)(t1-t0)*1e-9) / 1e9);
+        opt_gbps.push_back(bytes_per / ((double)(t3-t2)*1e-9) / 1e9);
     }
-    uint64_t t1 = moksha::pal::monotonic_ns();
-    // opt timing
-    uint64_t t2 = moksha::pal::monotonic_ns();
-    for (uint32_t it = 0; it < iters; ++it) {
-        opt.gemv_rows(tc.type, weights.data(), x.data(), q8k_n ? xq8k.data() : nullptr, q80_n ? xq80.data() : nullptr,
-                      y_opt.data(), n_rows, k, 0, false);
-    }
-    uint64_t t3 = moksha::pal::monotonic_ns();
-
-    const double bytes = (double)row_bytes * (double)n_rows * (double)iters;
-    const double scalar_s = (double)(t1 - t0) * 1e-9;
-    const double opt_s = (double)(t3 - t2) * 1e-9;
-    r.scalar_gbs = bytes / scalar_s / 1e9;
-    r.opt_gbs = bytes / opt_s / 1e9;
+    auto median = [](std::vector<double> v){ std::sort(v.begin(),v.end()); return v[v.size()/2]; };
+    r.scalar_gbs = median(scalar_gbps);
+    r.opt_gbs = median(opt_gbps);
     r.speedup = r.opt_gbs / (r.scalar_gbs > 0 ? r.scalar_gbs : 1e-9);
     r.ok = true;
     return r;
@@ -253,9 +259,12 @@ int main(int argc, char** argv) {
     }
 
     (void)threads;
-    std::printf("rows=%u k=%u iters=%u\n", n_rows, k, iters);
-    std::printf("\n%-8s %12s %12s %10s %12s\n", "type", "scalar GB/s", "opt GB/s", "speedup", "max_abs_diff");
-    std::printf("--------------------------------------------------------------------------------\n");
+    // quick BW ceiling (1T read) for efficiency
+    double ceiling_gbs = 0.0;
+    { const size_t bpt=256ull*1024ull*1024ull; std::vector<uint8_t> buf(bpt,1); std::atomic<uint64_t> sink{0}; auto w=[&](){uint64_t s=0; for(size_t i=0;i<bpt;i+=64)s+=buf[i]; sink.fetch_add(s,std::memory_order_relaxed);}; w(); uint64_t t0=moksha::pal::monotonic_ns(); for(int r=0;r<4;r++) w(); uint64_t t1=moksha::pal::monotonic_ns(); ceiling_gbs=(double)bpt*4/((double)(t1-t0)*1e-9)/1e9; (void)sink.load(); }
+    std::printf("rows=%u k=%u iters=%u ceiling(1T read)=%.2f GB/s\n", n_rows, k, iters, ceiling_gbs);
+    std::printf("\n%-8s %12s %12s %10s %8s %12s\n", "type", "scalar GB/s", "opt GB/s", "speedup", "eff%", "max_abs_diff");
+    std::printf("------------------------------------------------------------------------------------------\n");
 
     for (const auto& tc : kCases) {
         Result r = bench_one(tc, scalar, opt, n_rows, k, iters);
@@ -263,7 +272,7 @@ int main(int argc, char** argv) {
             std::printf("%-8s %12s\n", tc.name, "(unsupported)");
             continue;
         }
-        std::printf("%-8s %12.2f %12.2f %9.2fx %12.6g\n", r.name, r.scalar_gbs, r.opt_gbs, r.speedup, r.max_abs_diff);
+        std::printf("%-8s %12.2f %12.2f %9.2fx %7.1f%% %12.6g\n", r.name, r.scalar_gbs, r.opt_gbs, r.speedup, (r.opt_gbs/ceiling_gbs)*100.0, r.max_abs_diff);
     }
     return 0;
 }
