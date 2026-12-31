@@ -681,15 +681,17 @@ int main(int argc, char** argv) {
             VkCommandBufferBeginInfo bi{VKST_COMMAND_BUFFER_BEGIN, nullptr, 0x1u, nullptr};
             if (vk.BeginCommandBuffer(cb, &bi) != 0) return false;
             vk.CmdResetQueryPool(cb, qp, qidx, 2u);
+            // Timestamps: BEFORE and AFTER the dispatch (COMPUTE stage both;
+            // stage value verified against the header -- BOTTOM_OF_PIPE is
+            // 0x2000, HOST 0x4000; an earlier draft had TRANSFER in its
+            // place). The "t1=0" mystery was NOT stage or position: it was a
+            // GetQueryPoolResults stride bug (see read_ts below).
             vk.CmdWriteTimestamp(cb, VKSTAGE_COMPUTE, qp, qidx);
             vk.CmdBindPipeline(cb, 1, pipe);
             vk.CmdBindDescriptorSets(cb, 1, pl, 0, 1, &dset, 0, nullptr);
             vk.CmdPushConstants(cb, pl, 0x20u, 0, 12, pc);
             vk.CmdDispatch(cb, groups, 1, 1);
-            // Bottom timestamp on BOTTOM_OF_PIPE (0x2000 -- the correct value;
-            // COMPUTE stage also read back 0 on this AMDVLK driver, as did
-            // the earlier 0x1000 mis-constant).
-            vk.CmdWriteTimestamp(cb, VKSTAGE_BOTTOM_OF_PIPE, qp, qidx + 1u);
+            vk.CmdWriteTimestamp(cb, VKSTAGE_COMPUTE, qp, qidx + 1u);
             VkMemoryBarrier mb{VKST_MEMORY_BARRIER, nullptr, VKACC_SHADER_WRITE, VKACC_HOST_READ};
             vk.CmdPipelineBarrier(cb, VKSTAGE_COMPUTE, VKSTAGE_HOST, 0, 1, &mb, 0, nullptr, 0, nullptr);
             vk.EndCommandBuffer(cb);
@@ -703,16 +705,22 @@ int main(int argc, char** argv) {
             // valid query-result flag at all.) Timestamps above
             // timestampValidBits are also undefined (spec) -- mask to the
             // family's valid width regardless.
+            // STRIDE TRAP (this was the whole "t1=0" mystery): with
+            // 64_BIT|WITH_AVAILABILITY each query occupies 16 bytes and the
+            // driver writes query i at i*stride. Passing stride = the whole
+            // buffer size put query 1's write OUTSIDE the buffer (offset 32
+            // in a 32-byte buffer) -- it was never written and we read our
+            // own zeros. Stride must be bytes-per-query, not buffer size.
             uint64_t t[4] = {0, 0, 0, 0};
-            // 64-bit + WAIT + WITH_AVAILABILITY: results come back as
-            // {ts0, avail0, ts1, avail1} so we can see if the driver marked
-            // the second write available at all.
             if (vk.GetQueryPoolResults(vk.dev, qp, qidx, 2, sizeof(t), t,
-                                       sizeof(t), 0x1u | 0x2u | 0x4u) != 0) return -1.0;
-            std::printf("      [ts-raw] t0=%llu a0=%llu t1=%llu a1=%llu period=%.4f valid=%u\n",
-                        (unsigned long long)t[0], (unsigned long long)t[1],
-                        (unsigned long long)t[2], (unsigned long long)t[3],
-                        ts_period, ts_valid_bits);
+                                       2u * sizeof(uint64_t), 0x1u | 0x2u | 0x4u) != 0) return -1.0;
+            static const bool ts_dbg = std::getenv("MOKSHA_TS_DEBUG") != nullptr;
+            if (ts_dbg) {
+                std::printf("      [ts-raw] t0=%llu a0=%llu t1=%llu a1=%llu period=%.4f valid=%u\n",
+                            (unsigned long long)t[0], (unsigned long long)t[1],
+                            (unsigned long long)t[2], (unsigned long long)t[3],
+                            ts_period, ts_valid_bits);
+            }
             const uint64_t mask = (ts_valid_bits >= 64 || ts_valid_bits == 0)
                                   ? ~0ULL : ((1ULL << ts_valid_bits) - 1ULL);
             const uint64_t d = (t[2] & mask) - (t[0] & mask);

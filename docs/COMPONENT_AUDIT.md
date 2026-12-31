@@ -296,3 +296,46 @@ Vulkan ABI traps recorded (all hit live):
   COMPUTE_PIPELINE=29, PIPELINE_LAYOUT=30, DESC_SET_LAYOUT=32, DESC_POOL=33,
   DESC_SET_ALLOC=34, WRITE_DESC_SET=35, COMMAND_POOL=39, CMD_BUF_ALLOC=40,
   CMD_BUF_BEGIN=42, MEMORY_BARRIER=46; descriptor type 7 = STORAGE_BUFFER.
+
+### 14.4 S7 shader harness (`tools/moksha_shader_harness.cpp`) — landed 2027-01-01
+
+Spec-conformant per HARNESS_SPEC §7: probe/init, ReBAR zero-copy buffers +
+upload, correctness vs the O0 float64 oracle (rule 4 — the verdict owner), O1
+local F32 GEMV reference (verified vs O0 each run), device `kernel_ns` via
+timestamp query pool split from host `submit_sync_ns` (R8), empty-submit
+dispatch-overhead control, interleaved CPU/GPU bench rounds (rule 6), J-DEVICE
+probe records, named ceilings (13.21 TF FP32 / 26.43 TF FP16 / 384 GB/s).
+Self-contained: no moksha_lib, MSVC-buildable (`cl /O2 /std:c++20 /EHsc /MD
+/I<moksha-root> tools\moksha_shader_harness.cpp`).
+
+Verification (all 4 cases, tol 1e-3, O0-owned):
+- decode_256x8x4096: rel 1.83e-06 PASS; prefill_512x64x4096: rel 2.02e-06 PASS.
+- device kernel_ns for decode GEMV: 0.005 ms (496 ticks x 10 ns/ts).
+
+Traps this harness burned down (all measured, not inferred):
+- **NULL-handle capture** (the amdvlk64 0xC0000005 "unfixable" crash):
+  `VkDescriptorSetAllocateInfo dsai{..., dp, ...}` declared BEFORE
+  `vkCreateDescriptorPool` baked a NULL pool into the create-info; the driver
+  faulted in vkAllocateDescriptorSets. Same trap on
+  `VkCommandBufferAllocateInfo`/command pool. Crash location "wandered"
+  (pool -> DSL -> teardown) because each crashed run left the driver in a
+  different state — that wandering was the misdirection. Rule: declare
+  create-infos that reference a handle AFTER the handle exists.
+- **GetQueryPoolResults stride**: with 64_BIT|WITH_AVAILABILITY each query is
+  16 bytes and query i is written at i*stride. Passing stride = whole-buffer
+  size sent query 1's data OUTSIDE the buffer -> read back as t1=0, a1=0
+  (~2^63-tick deltas, "1.8e14 ms"). Stride = bytes-per-query (16), not the
+  allocation size. WAIT_BIT is 0x2 (not 0x40); stage bits verified vs header:
+  BOTTOM_OF_PIPE=0x2000, HOST=0x4000, COMPUTE=0x800.
+- **props struct ABI**: real sizeof=824, limits@296 (4-byte align pad after
+  the UUID — VkDeviceSize members inside limits force 8-alignment),
+  timestampPeriod@720. Measured with a probe compiled against the real SDK
+  header, not inferred; two prior offset guesses (332, 664) and one heuristic
+  float-scan (15.9961) were wrong. The harness prints period=10.0000 ns/tick
+  (a round 10.0 — plausible AMDVLK constant; sanity-checked by the 496-tick
+  0.005 ms decode reading).
+- Compiler ruled out as a factor: MinGW and MSVC builds crash/fault
+  identically (user hypothesis "vulkan may require msvc compiling" — tested,
+  disproven, kept as documentation).
+- SPIR-V module under test spirv-val CLEAN (357 words, extracted via
+  MOKSHA_SPV_OP macro expansion).
