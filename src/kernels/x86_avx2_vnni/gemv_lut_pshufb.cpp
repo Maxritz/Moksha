@@ -3,6 +3,7 @@
 #include "src/kernels/dispatch.h"
 #include "src/kernels/ggml_iq_tables.h"
 #include <immintrin.h>
+#include <vector>
 
 namespace moksha {
 
@@ -503,20 +504,53 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
     }
 
     // ========================================================================
-    // PrismML Bonsai 1-bit / 2-bit / Ternary Quantized Kernels (Q1_0, PQ1_0, Q2_0, PQ2_0, PTQ1_0)
+    // Q1_0 / PQ1_0 — 1-bit sign blocks (group 128 / 64).
+    //
+    // Identity used: weight w = 2b-1 in {-1,+1}, so
+    //     dot(w, x) = sum(x) - 2 * sum_{b==0}(x)
+    // and sign_epi8(x, mask) with mask = 0x00/0xFF per bit returns exactly
+    // -x where the bit is 0 and 0 elsewhere — one op, no ±1 reconstruction
+    // (the old path built w_s8 with an extra `or` and a full sign multiply).
+    // sum(x) per 32-weight sub-block and the activation scale dx are
+    // row-invariant and hoisted out of the row loop.
+    //
+    // Bit expansion: the 4 sign bytes of a sub-block are broadcast with
+    // vbroadcastd and fanned out by one pshufb (shuf_b maps byte i to lanes
+    // 8i..8i+7), then AND with bit_sel + cmpeq gives the 0x00/0xFF mask.
+    //
+    // Why this cannot reach the 30+ GB/s byte ceiling of Q8_0: the harness
+    // metric counts packed bytes (0.125 B/weight here), so 30 GB/s would be
+    // 240 Gweights/s (~52 weights/cycle). The format is compute-bound: the
+    // honest AVX2 limit is ~0.3 ops/weight => ~3-4 GB/s. This rewrite targets
+    // that limit.
     // ========================================================================
     if (w_type == GgmlType::Q1_0 || w_type == GgmlType::PQ1_0) {
         const __m256i shuf_b = _mm256_setr_epi8(
             0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
-            0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1);
+            2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3);
         const __m256i bit_sel = _mm256_setr_epi8(
             1,2,4,8,16,32,64,-128, 1,2,4,8,16,32,64,-128,
             1,2,4,8,16,32,64,-128, 1,2,4,8,16,32,64,-128);
-        const __m256i zero8 = _mm256_setzero_si256();
-        const __m256i ones8 = _mm256_set1_epi8(1);
+        const __m256i zero8  = _mm256_setzero_si256();
+        const __m256i ones8  = _mm256_set1_epi8(1);
+        const __m256i ones16 = _mm256_set1_epi16(1);
         const size_t blck   = (w_type == GgmlType::Q1_0) ? 128 : 64;
         const size_t n_sub  = blck / 32;
         const size_t nb     = k / blck;
+
+        // Row-invariant activation side: dx (fp16 scale) and sum(x) per
+        // 32-weight sub-block, computed once for all rows.
+        std::vector<float>   dxs(nb * n_sub);
+        std::vector<int32_t> xsums(nb * n_sub);
+        for (size_t b = 0; b < nb; ++b) {
+            for (size_t sub = 0; sub < n_sub; ++sub) {
+                const block_q8_0& xb = x_q80[b * n_sub + sub];
+                dxs[b * n_sub + sub] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb.d)));
+                const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
+                xsums[b * n_sub + sub] =
+                    hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8, xv), ones16));
+            }
+        }
 
         for (size_t r = 0; r < n_rows; ++r) {
             const uint8_t* wr = w_base + r * row_bytes;
@@ -539,17 +573,21 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
 
                 for (size_t sub = 0; sub < n_sub; ++sub) {
                     const block_q8_0& xb = x_q80[b * n_sub + sub];
-                    const float dx       = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb.d)));
-                    uint16_t b_lo = 0, b_hi = 0;
-                    std::memcpy(&b_lo, qs_base + sub * 4 + 0, 2);
-                    std::memcpy(&b_hi, qs_base + sub * 4 + 2, 2);
-                    const __m256i raw = _mm256_set_m128i(_mm_cvtsi32_si128(b_hi), _mm_cvtsi32_si128(b_lo));
-                    const __m256i rep = _mm256_shuffle_epi8(raw, shuf_b);
-                    // bit == 0 -> cmpeq == 0xFF (-1), (-1)|1 == -1; bit == 1 -> cmpeq == 0, 0|1 == +1!
-                    const __m256i w_s8 = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(rep, bit_sel), zero8), ones8);
+                    uint32_t raw32;
+                    std::memcpy(&raw32, qs_base + sub * 4, 4);
+                    // 4 sign bytes -> 32 lanes: byte i at lanes 8i..8i+7.
+                    const __m256i rep  = _mm256_shuffle_epi8(
+                        _mm256_broadcastd_epi32(_mm_cvtsi32_si128((int)raw32)), shuf_b);
+                    // mask = 0xFF where bit == 0.
+                    const __m256i mask = _mm256_cmpeq_epi8(_mm256_and_si256(rep, bit_sel), zero8);
                     const __m256i xv   = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb.qs));
-                    const __m256i p32  = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, _mm256_sign_epi8(xv, w_s8)), ones16);
-                    total += (dw * dx) * static_cast<float>(hsum256_i32(p32));
+                    // neg = sum_{bit==0}(-x) as i32.
+                    const __m256i neg  = _mm256_madd_epi16(
+                        _mm256_maddubs_epi16(ones8, _mm256_sign_epi8(xv, mask)), ones16);
+                    const int32_t nd   = hsum256_i32(neg);
+                    // dot = sum(x) - 2*sum_{bit==0}(x) = xsum + 2*nd (nd <= 0).
+                    total += (dw * dxs[b * n_sub + sub])
+                           * static_cast<float>(xsums[b * n_sub + sub] + 2 * nd);
                 }
             }
             y_out[r] = total;
@@ -716,67 +754,94 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
         return true;
     }
 
+    // ========================================================================
+    // PTQ1_0 — 128-value base-3 block (PrismML/upstream ternary, group 128).
+    //
+    // Layout (28 B): qs[0..15] -> stage 1, digit n of byte m = trit n*16+m
+    // (80 trits); qs[16..23] -> stage 2, trit 80 + n*8 + m (40 trits); qh[0..1]
+    // -> 4 trits each at 120..127 (8 trits); d = trailing FP16 scale. Digit n
+    // of a byte is ((byte*3^n) & 0xFF)*3 >> 8 in 0..2, folded here into one
+    // mulhi_epu16 against 0x0300; the dot subtracts 1 per trit in the FLOAT
+    // domain, so the integer side stays unsigned and feeds `maddubs` directly.
+    //
+    // The per-chunk activation scales (dx) and quantized sums (xs) depend only
+    // on x, never on the row: they are computed ONCE for all blocks before the
+    // row loop. (A block-outer/row-inner order was measured 1.47 vs 1.94 GB/s —
+    // strided weight access costs more than the hoisted math saves — so the
+    // row-streaming order is kept and only the row-invariant work is hoisted.)
+    //
+    // Overflow: u in 0..2 times int8 x gives |pair| <= 512 in the maddubs i16
+    // lanes; the madd to i32 and the per-row float accumulation stay exact.
+    // ========================================================================
     if (w_type == GgmlType::PTQ1_0) {
-        const __m256i ones8 = _mm256_set1_epi8(1);
-        static constexpr uint8_t kPow3[5] = {1, 3, 9, 27, 81};
+        static_assert(sizeof(block_ptq1_0) == 28, "PTQ1_0 block layout changed");
+        static constexpr uint16_t kPow3[5] = {1, 3, 9, 27, 81};
+        const __m256i ones8v  = _mm256_set1_epi8(1);
+        const __m256i ones16  = _mm256_set1_epi16(1);
+        const __m256i m_byte_w = _mm256_set1_epi16(0x00FF);
+        const __m256i mul3_hi  = _mm256_set1_epi16(0x0300); // (t*0x300)>>16 == (t*3)>>8 for t <= 255
+        const __m128i m_byte   = _mm_set1_epi16(0x00FF);
+        const __m128i mul3_hi_s = _mm_set1_epi16(0x0300);
+        const uint8_t (*lut)[256] = trit_byte_lut();
         const size_t nb = k / 128;
+
+        // Row-invariant activation side: 4 q8_0 chunks per 128-trit block.
+        std::vector<float>   dx4(nb * 4);
+        std::vector<int32_t> xs4(nb * 4);
+        for (size_t b = 0; b < nb; ++b) {
+            for (int j = 0; j < 4; ++j) {
+                const block_q8_0& xb = x_q80[b * 4 + j];
+                dx4[b * 4 + j] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb.d)));
+                const __m256i xv = _mm256_loadu_si256((const __m256i*)xb.qs);
+                xs4[b * 4 + j] = hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(ones8v, xv), ones16));
+            }
+        }
 
         for (size_t r = 0; r < n_rows; ++r) {
             const auto* wb = reinterpret_cast<const block_ptq1_0*>(w_base + r * row_bytes);
             float total = 0.0f;
-            auto unpack_ptq = [&](size_t b, uint8_t* u_trits, float& dw) -> bool {
-                if ((b / 2) < 64 && ((exact_zero_mask >> (b / 2)) & 1ULL)) return false;
-                dw = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(wb[b].d)));
-                const __m128i q16_lo = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 0)));
-                const __m128i q16_hi = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 8)));
-                const __m128i q8_s2  = _mm_cvtepu8_epi16(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 16)));
-                const __m128i m_byte = _mm_set1_epi16(0x00FF);
-                const __m128i mul3   = _mm_set1_epi16(3);
-                for (int n = 0; n < 5; ++n) {
-                    const __m128i p = _mm_set1_epi16(kPow3[n]);
-                    const __m128i t0 = _mm_srli_epi16(_mm_mullo_epi16(_mm_and_si128(_mm_mullo_epi16(q16_lo, p), m_byte), mul3), 8);
-                    const __m128i t1 = _mm_srli_epi16(_mm_mullo_epi16(_mm_and_si128(_mm_mullo_epi16(q16_hi, p), m_byte), mul3), 8);
-                    _mm_storeu_si128(reinterpret_cast<__m128i*>(u_trits + n * 16), _mm_packus_epi16(t0, t1));
-                    const __m128i t2 = _mm_srli_epi16(_mm_mullo_epi16(_mm_and_si128(_mm_mullo_epi16(q8_s2, p), m_byte), mul3), 8);
-                    _mm_storel_epi64(reinterpret_cast<__m128i*>(u_trits + 80 + n * 8), _mm_packus_epi16(t2, t2));
-                }
-                for (int n = 0; n < 4; ++n) {
-                    const uint8_t q0 = static_cast<uint8_t>(wb[b].qh[0] * kPow3[n]);
-                    const uint8_t q1 = static_cast<uint8_t>(wb[b].qh[1] * kPow3[n]);
-                    u_trits[120 + n * 2 + 0] = static_cast<uint8_t>((static_cast<uint16_t>(q0) * 3u) >> 8);
-                    u_trits[120 + n * 2 + 1] = static_cast<uint8_t>((static_cast<uint16_t>(q1) * 3u) >> 8);
-                }
-                return true;
-            };
-            auto dot_ptq = [&](size_t b, const uint8_t* u_trits, float dw) {
-                // 2+2 interleaved sub-blocks
-                const block_q8_0& xb0 = x_q80[b * 4 + 0];
-                const block_q8_0& xb1 = x_q80[b * 4 + 1];
-                const block_q8_0& xb2 = x_q80[b * 4 + 2];
-                const block_q8_0& xb3 = x_q80[b * 4 + 3];
-                const float dx0 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb0.d)));
-                const float dx1 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb1.d)));
-                const float dx2 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb2.d)));
-                const float dx3 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(xb3.d)));
-                const __m256i wu0=_mm256_loadu_si256((const __m256i*)(u_trits+0));   const __m256i xv0=_mm256_loadu_si256((const __m256i*)xb0.qs);
-                const __m256i wu1=_mm256_loadu_si256((const __m256i*)(u_trits+32));  const __m256i xv1=_mm256_loadu_si256((const __m256i*)xb1.qs);
-                const __m256i wu2=_mm256_loadu_si256((const __m256i*)(u_trits+64));  const __m256i xv2=_mm256_loadu_si256((const __m256i*)xb2.qs);
-                const __m256i wu3=_mm256_loadu_si256((const __m256i*)(u_trits+96));  const __m256i xv3=_mm256_loadu_si256((const __m256i*)xb3.qs);
-                const __m256i dot0=_mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(wu0,xv0),ones16), _mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv0),ones16));
-                const __m256i dot1=_mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(wu1,xv1),ones16), _mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv1),ones16));
-                const __m256i dot2=_mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(wu2,xv2),ones16), _mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv2),ones16));
-                const __m256i dot3=_mm256_sub_epi32(_mm256_madd_epi16(_mm256_maddubs_epi16(wu3,xv3),ones16), _mm256_madd_epi16(_mm256_maddubs_epi16(ones8,xv3),ones16));
-                total += (dw*dx0)*(float)hsum256_i32(dot0) + (dw*dx1)*(float)hsum256_i32(dot1) + (dw*dx2)*(float)hsum256_i32(dot2) + (dw*dx3)*(float)hsum256_i32(dot3);
-            };
+            alignas(32) uint8_t u0[128], u1[128];
             size_t b = 0;
-            alignas(32) uint8_t u0[128], u1[128]; float dw0=0.0f, dw1=0.0f;
+            auto unpack = [&](size_t blk, uint8_t* u_trits) {
+                {
+                    const __m256i q16w = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)wb[blk].qs));
+                    const __m128i q8w  = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*)(wb[blk].qs + 16)));
+                    for (int n = 0; n < 5; ++n) {
+                        const __m256i p = _mm256_set1_epi16(static_cast<short>(kPow3[n]));
+                        const __m256i mag = _mm256_mulhi_epu16(
+                            _mm256_and_si256(_mm256_mullo_epi16(q16w, p), m_byte_w), mul3_hi);
+                        _mm_storeu_si128((__m128i*)(u_trits + n * 16),
+                            _mm_packus_epi16(_mm256_castsi256_si128(mag), _mm256_extracti128_si256(mag, 1)));
+                        const __m128i ps = _mm_set1_epi16(static_cast<short>(kPow3[n]));
+                        const __m128i mag2 = _mm_mulhi_epu16(
+                            _mm_and_si128(_mm_mullo_epi16(q8w, ps), m_byte), mul3_hi_s);
+                        _mm_storel_epi64((__m128i*)(u_trits + 80 + n * 8), _mm_packus_epi16(mag2, mag2));
+                    }
+                    for (int n = 0; n < 4; ++n) {
+                        u_trits[120 + n * 2 + 0] = lut[n][wb[blk].qh[0]];
+                        u_trits[120 + n * 2 + 1] = lut[n][wb[blk].qh[1]];
+                    }
+                }
+            };
+            auto dot = [&](size_t blk, const uint8_t* u_trits) {
+                const float dwb = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(wb[blk].d)));
+                for (int j = 0; j < 4; ++j) {
+                    const __m256i wu = _mm256_load_si256((const __m256i*)(u_trits + j * 32));
+                    const __m256i xv = _mm256_loadu_si256((const __m256i*)x_q80[blk * 4 + j].qs);
+                    const int32_t dotu = hsum256_i32(_mm256_madd_epi16(_mm256_maddubs_epi16(wu, xv), ones16));
+                    total += dx4[blk * 4 + j] * dwb * static_cast<float>(dotu - xs4[blk * 4 + j]);
+                }
+            };
             for (; b + 2 <= nb; b += 2) {
-                bool v0 = unpack_ptq(b, u0, dw0);
-                bool v1 = unpack_ptq(b+1, u1, dw1);
-                if (v0) dot_ptq(b, u0, dw0);
-                if (v1) dot_ptq(b+1, u1, dw1);
+                if (!((b / 2) < 64 && ((exact_zero_mask >> (b / 2)) & 1ULL))) unpack(b, u0);
+                if (!(((b+1) / 2) < 64 && ((exact_zero_mask >> ((b+1) / 2)) & 1ULL))) unpack(b + 1, u1);
+                if (!((b / 2) < 64 && ((exact_zero_mask >> (b / 2)) & 1ULL))) dot(b, u0);
+                if (!(((b+1) / 2) < 64 && ((exact_zero_mask >> ((b+1) / 2)) & 1ULL))) dot(b + 1, u1);
             }
-            for (; b < nb; ++b) { bool v0 = unpack_ptq(b,u0,dw0); if(v0) dot_ptq(b,u0,dw0); }
+            for (; b < nb; ++b) {
+                if ((b / 2) < 64 && ((exact_zero_mask >> (b / 2)) & 1ULL)) continue;
+                unpack(b, u0); dot(b, u0);
+            }
             y_out[r] = total;
         }
         return true;

@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 #include <thread>
 #include <atomic>
@@ -270,6 +271,12 @@ static bool o0_oracle_dot(moksha::GgmlType type, const uint8_t* w_rows, size_t r
 
 static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar, const moksha::KernelTable& opt,
                            uint32_t n_rows, uint32_t k) {
+    // Compact %g-ish formatter for the O0 columns ("0" when exactly zero).
+    static const auto fmt_g = [](double v) {
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "%g", v);
+        return std::string(buf);
+    };
     const size_t row_bytes = moksha::ggml_row_bytes(tc.type, k);
     if (row_bytes == 0) return false;
     std::vector<float> src(k);
@@ -354,8 +361,11 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
     }
     const bool pass_det = (max_det == 0.0);
     const bool pass_batch = (max_batch < 1e-3);
-    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|opt-O0|=%g max|scalar-O0|=%g max|ext-act|=%g max|det|=%g max|batch4|=%g %s\n",
-                tc.name, max_opt_scalar, max_scalar_ref, max_opt_o0, max_scalar_o0, max_ext, max_det, max_batch,
+    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|opt-O0|=%s max|scalar-O0|=%s max|ext-act|=%g max|det|=%g max|batch4|=%g %s\n",
+                tc.name, max_opt_scalar, max_scalar_ref,
+                o0_available ? fmt_g(max_opt_o0).c_str() : "n/a",
+                o0_available ? fmt_g(max_scalar_o0).c_str() : "n/a",
+                max_ext, max_det, max_batch,
                 (pass&&pass_ext&&pass_det&&pass_batch)?"PASS":"FAIL");
     return pass && pass_ext && pass_det && pass_batch;
 }
