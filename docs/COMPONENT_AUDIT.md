@@ -510,3 +510,30 @@ qkv 9%, wo 7%, prep 1.5%. The next ffn win would have to come from the
 kernels themselves (Q5_K gate_up 485 GF is 87% of the Q4_K rate on the
 same shape - the 5th unpack bit plane is the measured cost), or from
 overlapping weight streaming with compute.
+
+### 14.10 attn sub-phases + alpha exp-skip (2027-01-01)
+
+SHERLOCK-PF attn/loop split into { kv_store | attn_batch }, plus a
+logits_gemv line for the last-chunk logits GEMV that ran OUTSIDE all
+phase timers (that was the phases-sum vs wall gap).
+
+s1-mini 256-tok prefill: attn/loop 311 ms = kv_store 76.0 + attn_batch
+235.2; logits_gemv 22.5 ms. Arithmetic: 4.4M attends / 235 ms =
+~53 ns/attend -> the inner loop is the cost, and it called std::exp
+TWICE per attend (softmax running-max rescale).
+
+Fix (6665936): alpha = exp(m_prev - m_new) == 1.0f exactly when the
+score does not raise the running max (m_prev == m_new; exp(0) = 1.0 in
+IEEE) - the common case inside a prefill chunk. Skipping the libm call
+there is bit-identical. Applied to BOTH attention paths (single-token
+attend_pos in execute_layer_attention and the batched
+attention_decode_batch).
+
+Measured: s1-mini CLI prefill 100.2 -> 108.1 tok/s (+8%), 24-tok
+generation hash-identical to the frozen pre-change binary
+(moksha_ref_exp.exe). MiniCPM5-2B 42.8 -> 43.7 tok/s, hash-identical.
+44/44 ctest, gateA PASS, test_iq ALL PASS.
+
+Remaining attn_batch headroom: ~53 ns/attend is still 2-3x a pure
+fp16-dot+exp+fmadd; the next suspects are dot_rotated_q_key's mode
+dispatch per attend and the exact-island/ring slot arithmetic.
