@@ -59,6 +59,8 @@ MOKSHA_TARGET_AVX2 inline __m256i avx2_dpbusd_u6_s8(__m256i acc, __m256i u8_w, _
 }
 
 // Pure AVX2 signed s8 (in [-127..127]) * signed s8 (in [-127..127]) -> int32 accumulate (zero saturation!)
+// Invariant: activation quantizers clamp to [-127,127] (never -128), so
+// _mm256_sign_epi8 cannot hit the INT8_MIN negation overflow case.
 MOKSHA_TARGET_AVX2 inline __m256i avx2_dpbssd_s8(__m256i acc, __m256i s8_w, __m256i s8_x) noexcept {
     const __m256i ones = _mm256_set1_epi16(1);
     const __m256i aw   = _mm256_abs_epi8(s8_w);
@@ -1204,30 +1206,28 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
         const bool is_bf16 = (w_type == GgmlType::BF16);
         for (size_t r = 0; r < n_rows; ++r) {
             const auto* wb = reinterpret_cast<const uint16_t*>(w_base + r * row_bytes);
-            for (size_t t = 0; t < batch_m; ++t) y_batch[t * y_stride + r] = 0.0f;
-
-            size_t i = 0;
-            for (; i + 8 <= k; i += 8) {
-                const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb + i));
-                const __m256  wf = is_bf16
-                                       ? _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h8), 16))
-                                       : _mm256_cvtph_ps(h8);
-                for (size_t t = 0; t < batch_m; ++t) {
+            for (size_t t = 0; t < batch_m; ++t) {
+                __m256 acc = _mm256_setzero_ps();
+                size_t i = 0;
+                for (; i + 8 <= k; i += 8) {
+                    const __m128i h8 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wb + i));
+                    const __m256  wf = is_bf16
+                                           ? _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h8), 16))
+                                           : _mm256_cvtph_ps(h8);
                     const __m256 xf = _mm256_loadu_ps(x_f32_batch + t * x_f32_stride + i);
-                    const __m256 p  = _mm256_mul_ps(wf, xf);
-                    const __m128 lo = _mm256_castps256_ps128(p);
-                    const __m128 hi = _mm256_extractf128_ps(p, 1);
-                    __m128 s = _mm_add_ps(lo, hi);
-                    s = _mm_hadd_ps(s, s);
-                    s = _mm_hadd_ps(s, s);
-                    y_batch[t * y_stride + r] += _mm_cvtss_f32(s);
+                    acc = _mm256_fmadd_ps(wf, xf, acc);
                 }
-            }
-            for (; i < k; ++i) {
-                const float wv = is_bf16 ? bf16_to_fp32(wb[i]) : fp16_to_fp32(wb[i]);
-                for (size_t t = 0; t < batch_m; ++t) {
-                    y_batch[t * y_stride + r] += wv * x_f32_batch[t * x_f32_stride + i];
+                const __m128 lo = _mm256_castps256_ps128(acc);
+                const __m128 hi = _mm256_extractf128_ps(acc, 1);
+                __m128 s = _mm_add_ps(lo, hi);
+                s = _mm_hadd_ps(s, s);
+                s = _mm_hadd_ps(s, s);
+                float sum = _mm_cvtss_f32(s);
+                for (; i < k; ++i) {
+                    const float wv = is_bf16 ? bf16_to_fp32(wb[i]) : fp16_to_fp32(wb[i]);
+                    sum += wv * x_f32_batch[t * x_f32_stride + i];
                 }
+                y_batch[t * y_stride + r] = sum;
             }
         }
         return;
