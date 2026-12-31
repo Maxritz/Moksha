@@ -265,3 +265,163 @@ No backend-specific logic in harness core.
 - report.md (summary table)
 - raw JTAG logs
 - before/after diff
+
+
+## Case schema (example)
+
+```json
+{
+  "id": "C.gemv.q4_k.256x4096.t4",
+  "stage": "C",
+  "component": "gemv",
+  "quant": "q4_k",
+  "impl": "scalar",
+  "shape": {"m":256, "n":1, "k":4096},
+  "threads": 4,
+  "seed": 12345,
+  "cache_mode": "warm",
+  "layout": "contiguous",
+  "reference": "scalar",
+  "tolerance": {"mode":"abs", "max":1e-3},
+  "runs": {"warmup":2, "measure":10}
+}
+```
+
+## JTAG record (example)
+
+```json
+{"name":"J-GEMV","stage":"C","component":"gemv","impl":"avx2","case":"C.gemv.q4_k.256x4096.t4","bytes_in":2097152,"bytes_out":1024,"calls":1,"ns":84231,"checksum":"0x...","aux":{"quant":"q4_k","m":256,"k":4096,"threads":4}}
+```
+
+## Adapter ABI (concrete)
+
+```text
+describe() -> {name,version,kind,supports[]}
+prepare(case) -> ctx
+run(ctx, inputs) -> outputs
+measure(ctx) -> [jtag_records]
+verify(outputs, reference, tolerance) -> {pass,max_diff}
+cleanup(ctx)
+```
+Supports kinds: cpu, gpu, accelerator, external. External adapters wrap binaries/runtimes (llama.cpp, veltra, vLLM, SGLang, etc.) via stdin/stdout/file contract.
+
+## Execution modes
+- `--mode quick` (smoke, small matrix)
+- `--mode full` (all quants/shapes/threads)
+- `--mode nightly` (full + models + external refs)
+- `--mode ci` (deterministic subset, regression gate)
+
+## Exit codes
+- 0 PASS
+- 1 VERIFY_FAIL
+- 2 PERF_REGRESSION
+- 3 BUILD/LOAD_FAIL
+- 4 UNSUPPORTED
+- 5 NONDETERMINISTIC/TIMEOUT
+
+## Minimum matrix for 99% coverage
+
+| Area | Minimum required |
+|---|---|
+| Quants | every supported quant x dequant + quantize(if any) + gemv + gemm/prefill |
+| Shapes | M=1 decode + M=16/64 prefill; small/medium/large K,N |
+| Threads | 1,4,6,12 (or machine max) |
+| Cache | cold + warm |
+| Components | every component in COMPONENT_AUDIT.md has at least 1 micro case |
+| Slices | token embed->logits slice; load->first token; layer slice |
+| Models | every supported local model smoke; selected models full perf |
+| Backends | every registered impl x supported cases |
+| External refs | at least one reference adapter path (llama.cpp) for logits/perf sanity |
+| Regression | baseline stored; CI gate compares |
+
+## Checklist (definition of 99%)
+- [ ] All stages A-E have cases.
+- [ ] All components listed in COMPONENT_AUDIT.md have cases.
+- [ ] All quants have correctness + perf cases.
+- [ ] All registered impls run the same cases.
+- [ ] Swap/composition mode works.
+- [ ] Boundary checksums enabled.
+- [ ] Baseline/regression store works.
+- [ ] JSON+MD reports emitted.
+- [ ] External reference adapter works.
+- [ ] End-to-end model matrix runs.
+
+
+## Case schema (example)
+
+```json
+{
+  "id": "C.gemv.q4_k.256x4096.t4",
+  "stage": "C",
+  "component": "gemv",
+  "quant": "q4_k",
+  "impl": "scalar",
+  "shape": {"m":256, "n":1, "k":4096},
+  "threads": 4,
+  "seed": 12345,
+  "cache_mode": "warm",
+  "layout": "contiguous",
+  "reference": "scalar",
+  "tolerance": {"mode":"abs", "max":1e-3},
+  "runs": {"warmup":2, "measure":10}
+}
+```
+
+## JTAG record (example)
+
+```json
+{"name":"J-GEMV","stage":"C","component":"gemv","impl":"avx2","case":"C.gemv.q4_k.256x4096.t4","bytes_in":2097152,"bytes_out":1024,"calls":1,"ns":84231,"checksum":"0x...","aux":{"quant":"q4_k","m":256,"k":4096,"threads":4}}
+```
+
+## Adapter ABI (concrete)
+
+```text
+describe() -> {name,version,kind,supports[]}
+prepare(case) -> ctx
+run(ctx, inputs) -> outputs
+measure(ctx) -> [jtag_records]
+verify(outputs, reference, tolerance) -> {pass,max_diff}
+cleanup(ctx)
+```
+Supports kinds: cpu, gpu, accelerator, external. External adapters wrap binaries/runtimes (llama.cpp, veltra, vLLM, SGLang, etc.) via stdin/stdout/file contract.
+
+## Execution modes
+- `--mode quick` (smoke, small matrix)
+- `--mode full` (all quants/shapes/threads)
+- `--mode nightly` (full + models + external refs)
+- `--mode ci` (deterministic subset, regression gate)
+
+## Exit codes
+- 0 PASS
+- 1 VERIFY_FAIL
+- 2 PERF_REGRESSION
+- 3 BUILD/LOAD_FAIL
+- 4 UNSUPPORTED
+- 5 NONDETERMINISTIC/TIMEOUT
+
+## Minimum matrix for 99% coverage
+
+| Area | Minimum required |
+|---|---|
+| Quants | every supported quant x dequant + quantize(if any) + gemv + gemm/prefill |
+| Shapes | M=1 decode + M=16/64 prefill; small/medium/large K,N |
+| Threads | 1,4,6,12 (or machine max) |
+| Cache | cold + warm |
+| Components | every component in COMPONENT_AUDIT.md has at least 1 micro case |
+| Slices | token embed->logits slice; load->first token; layer slice |
+| Models | every supported local model smoke; selected models full perf |
+| Backends | every registered impl x supported cases |
+| External refs | at least one reference adapter path (llama.cpp) for logits/perf sanity |
+| Regression | baseline stored; CI gate compares |
+
+## Checklist (definition of 99%)
+- [ ] All stages A-E have cases.
+- [ ] All components listed in COMPONENT_AUDIT.md have cases.
+- [ ] All quants have correctness + perf cases.
+- [ ] All registered impls run the same cases.
+- [ ] Swap/composition mode works.
+- [ ] Boundary checksums enabled.
+- [ ] Baseline/regression store works.
+- [ ] JSON+MD reports emitted.
+- [ ] External reference adapter works.
+- [ ] End-to-end model matrix runs.
