@@ -1,0 +1,188 @@
+# Moksha Component Audit (piece-by-piece, Doxygen-style)
+
+Goal: treat every component as an absolute piece with a measured harness. No guessing.
+For each piece: **what it does**, **inputs/outputs**, **harness/test**, **metrics** (time, bytes, throughput, calls/streams), **pass/fail**.
+
+Metrics are mandatory per piece:
+- time (ns/us/ms), calls, bytes read/written, throughput (GB/s or tok/s), streams/tiles/dispatches, correctness (max abs diff / gate / checksum).
+
+Status legend: `[ ]` not measured, `[~]` partial, `[x]` measured with evidence.
+
+---
+
+## 0. Harness/trace infrastructure (must exist before optimization)
+
+- [x] `tools/moksha_kernel_harness.cpp` — scalar-vs-opt GEMV per quant type; selfcheck; DRAM BW (`--bw`). Metrics: GB/s, max_abs_diff.
+- [x] `tools/moksha_component_harness.cpp` — rmsnorm/rope/quantize_q8_0/quantize_q8_K/swiglu microbench; Vulkan probe. Metrics: us, GB/s, bytes.
+- [x] `tools/moksha_perf_harness.cpp` — model open/plan/prefill/decode stage timing; `--vulkan-uma`. Metrics: ms, tok/s.
+- [x] Engine SHERLOCK trace (`MOKSHA_TRACE=1`) — attn/router/shared/moe/logits/norm/gemv bytes+calls + TP counters.
+- [ ] Extend component harness to compare **scalar vs opt** for every component (not just gemv).
+- [ ] Add per-component harness for: attn decode, KV store/read, MoE exec, dense FFN, sampler, tokenizer, GGUF open/plan.
+- [ ] Add per-op counters in engine: bytes/calls per GEMV kind (attn_qkv/attn_out/ffn_gate/ffn_up/ffn_down/logits/router), per-layer.
+- [ ] Add threadpool dispatch/wait/futex latency histogram (not just totals).
+
+---
+
+## 1. PAL / platform (`src/pal/*`)
+### 1.1 `pal.h` (interface)
+- [ ] Contract audit: clock, alloc, mmap/file IO, futex, NUMA/affinity, huge pages. Doxygen: each API pre/post/units.
+### 1.2 `pal_windows.cpp`
+- [ ] Harness: monotonic_ns resolution/overhead; aligned alloc; mmap/read throughput; futex/wake latency.
+- [~] Evidence: used by all benches; direct-IO path inspected (TODO P0). Missing: dedicated microbench.
+### 1.3 `pal_linux.cpp` / `pal_android.cpp`
+- [ ] Portability compile check (Linux CI/cross). Not measured on this Windows session.
+
+## 2. Core (`src/core/*`)
+### 2.1 `types.h` — GGML types, block structs, fp16/bf16
+- [x] Correctness: block sizes static_asserted; fp16/bf16 conversions used by kernels.
+- [ ] Harness: fp16/bf16 conversion throughput; ggml_row_bytes/quantize type coverage table.
+### 2.2 `topology.cpp/h` — CPU feature detection
+- [ ] Harness: detect latency; report AVX2/FMA/F16C/VNNI/NEON; verify selected kernel table.
+### 2.3 `threadpool.cpp/h` — worker pool / dispatch
+- [x] Counters: dispatches/futex waits printed in SHERLOCK.
+- [ ] Harness: dispatch latency (empty task), barrier cost, scaling 1/2/4/6/12 threads, queue contention; bytes/call overhead.
+- [ ] Metric: dispatches/token, waits/token, us/dispatch.
+### 2.4 `arena.cpp/h` — StaticArena
+- [ ] Harness: alloc/reset/freeze cost; peak bytes; fragmentation (should be none); alignment.
+### 2.5 `telemetry.cpp/h`
+- [ ] Harness: log overhead when enabled/disabled.
+### 2.6 `route_digest.cpp/h`
+- [ ] Harness: digest update cost per routed layer/token.
+
+## 3. Config (`src/config/*`)
+### 3.1 `binder.cpp/h`
+- [ ] Harness: bind/parse time; no hot-path cost after open.
+
+## 4. GGUF / model load (`src/gguf/*`)
+### 4.1 `gguf_reader.cpp/h`
+- [ ] Harness: open/parse metadata time; tensor table lookup; mmap vs read path; bytes read.
+### 4.2 `arch_registry.cpp/h`
+- [~] Supported-arch matrix tested manually (`--plan` sweep). Unsupported listed in TODO.
+- [ ] Harness: arch detection time; tensor contract validation report per model.
+### 4.3 `gguf_writer.cpp/h`
+- [ ] Harness: write correctness/throughput (if used).
+### 4.4 `bitplane_pack.cpp/h`
+- [ ] Harness: pack/unpack throughput; bytes ratio.
+### 4.5 `tokenizer_retarget.cpp/h`
+- [ ] Harness: retarget correctness/time.
+
+## 5. Tokenizer / sampler (`src/tokenizer/*`)
+### 5.1 `tokenizer.cpp/h` (BPE)
+- [ ] Harness: encode/decode throughput (tokens/s, bytes/s); long prompt; special tokens.
+### 5.2 `sampler.cpp/h`
+- [ ] Harness: greedy/top-k/top-p/temperature latency per token; RNG determinism.
+### 5.3 `bpe_train.cpp/h`
+- [ ] Harness: train throughput/correctness (if in scope).
+### 5.4 `eval_corpus.cpp/h`
+- [ ] Harness: eval throughput.
+
+## 6. Kernels (`src/kernels/*`) — CPU hot path
+### 6.1 `dispatch.cpp/h` — kernel table selection
+- [ ] Harness: dispatch selection once; function-pointer call overhead.
+### 6.2 `ref_scalar.cpp` — scalar reference
+- [x] GEMV selfcheck vs opt for all covered types (harness).
+- [x] IQ dequant/gemv/quantize roundtrip for 7 new IQ types.
+- [ ] Per-type dequant throughput; per-type quantize throughput.
+### 6.3 `quant_act.cpp` — quantize/activation
+- [x] Component harness: quantize_q8_0, quantize_q8_K, swiglu.
+- [ ] Add scalar-vs-opt comparison; add all activation kinds; add Q4_K activation quant path if used.
+### 6.4 `ggml_iq_tables.h` + `iq_quantize.cpp/h`
+- [x] Correctness roundtrips for IQ2_XXS/XS/S/3_XXS/3_S/1_S/1_M.
+- [ ] Quantize throughput per IQ type; init cost (grid build) once.
+### 6.5 `x86_avx2_vnni/gemv_vnni.cpp`
+- [~] GEMV throughput via kernel harness (many types). Weak: Q4_1 4.23, Q5_1 4.34, Q2_K 4.50, Q3_K 4.59, Q1_0 1.76, PTQ1_0 1.35.
+- [ ] Per-type AVX2 vs scalar vs AVX-VNNI comparison; tile size sensitivity.
+### 6.6 `x86_avx2_vnni/gemv_lut_pshufb.cpp`
+- [~] Covered by harness (IQ4_NL/X S, TQ/PQ/PTQ paths). PTQ1_0 neutral hsum merge measured.
+- [ ] LUT kernel per-type throughput; unpack cost breakdown.
+### 6.7 `x86_avx2_vnni/attn_avx2.cpp`
+- [ ] Harness: attention decode kernel throughput (tokens/s, GB/s), head sizes, GQA.
+### 6.8 `x86_avx2_vnni/swiglu_fused.cpp`
+- [ ] Harness: fused swiglu throughput vs separate.
+### 6.9 `arm_neon/*`
+- [ ] Cross-platform build + correctness (not on this Windows x86 machine).
+
+## 7. Vulkan (`src/kernels/vulkan/*`) — GPU path
+### 7.1 `vk_loader.cpp/h`
+- [x] Probe works (RX 6700 XT detected). Pipeline not ready / F32 UMA only.
+- [ ] Harness: init/shutdown time; capability report.
+### 7.2 `vk_uma_ctx.cpp` / `vk_spirv_gemm.h`
+- [ ] Quantized Vulkan GEMV/GEMM kernels (ALL quants) — not implemented. Start Q8_0, then Q4_K, then others.
+- [ ] Harness: correctness vs CPU scalar; GB/s; dispatch latency; VRAM/shared-memory usage.
+### 7.3 `vk_expert_affinity.cpp/h`
+- [ ] Harness: expert pin/migration cost; correctness.
+
+## 8. KV cache (`src/kv/*`)
+### 8.1 `kv_cache.cpp/h`
+- [ ] Harness: alloc/init, append token, readback correctness, bytes/token/layer.
+### 8.2 `kv_fetch.cpp/h`
+- [ ] Harness: fetch latency/throughput, block size, cache-hit behavior.
+### 8.3 `turbo_roto_kv.cpp/h`
+- [ ] Harness: roto/turbo transform throughput and correctness.
+### 8.4 `dual_band.cpp/h`
+- [ ] Harness: dual-band split/merge throughput.
+
+## 9. MoE / dense FFN (`src/moe/*`)
+### 9.1 `moe_exec.cpp/h`
+- [x] SHERLOCK shows up_gemm/down_gemm/quant/x_quant/acquire/release/reduce breakdown.
+- [ ] Harness: per-expert gemm throughput, batch size sensitivity, dispatch count.
+### 9.2 `expert_index.cpp/h`
+- [ ] Harness: lookup/route cost.
+### 9.3 `expert_policy.cpp/h`
+- [ ] Harness: policy decision cost.
+### 9.4 `logical_cache.cpp/h` / `physical_store.cpp/h`
+- [ ] Harness: hit/miss rate, eviction cost, bytes moved.
+### 9.5 `dense_pingpong_store.cpp/h`
+- [ ] Harness: ping-pong throughput, overlap, stall time.
+### 9.6 `predictor.cpp/h`
+- [ ] Harness: prediction accuracy/cost.
+### 9.7 `embed_stream.h`
+- [ ] Harness: embed load/stream throughput.
+
+## 10. VM / engine (`src/vm/*`)
+### 10.1 `engine.cpp/h` — open/prefill/decode
+- [x] Stage timings via perf harness (plan/open/prefill/decode).
+- [x] SHERLOCK component breakdown.
+- [ ] Function-by-function: token embed, rmsnorm, qkv proj, rope, kv store, attn, out proj, ffn/moe, final norm, logits, sample.
+- [ ] Metric per function: calls, bytes, us, % of step.
+### 10.2 `binding_spec.cpp/h` / `bytecode.cpp/h`
+- [ ] Harness: compile/bind cost (open-time).
+### 10.3 `tensor_accounting.cpp/h`
+- [ ] Harness: accounting correctness (bytes).
+### 10.4 `drafter_capture.cpp/h` / `layer_trace.cpp/h`
+- [ ] Harness: overhead when enabled/disabled.
+
+## 11. ARD (`src/ard/*`)
+### 11.1 `ard_directory.cpp/h` / `ard_sketch.cpp/h`
+- [ ] Harness: sketch/update/query cost; memory.
+
+## 12. Server (`src/server/*`)
+### 12.1 `http.cpp` / `http_win32.cpp` / `http.h`
+- [~] Win32 server builds and /health responds.
+- [ ] Harness: req/s, latency, streaming overhead.
+### 12.2 `openai_server.cpp/h`
+- [ ] Harness: request parse/dispatch/stream throughput.
+### 12.3 `chat_template.cpp/h` / `json.cpp/h`
+- [ ] Harness: parse/render cost.
+
+## 13. End-to-end model matrix (real decode proof)
+- [x] `E:\Tiny-Moe.Q4_K_M.gguf` 4T/6T/12T measured (overhead-dominated, 146-155 tok/s).
+- [x] `E:\Llama-3.2-1B-Instruct-Q8_0.gguf` 4T BW-bound 28.3 tok/s decode.
+- [x] `E:\Ternary-Bonsai-2-2B-PTQ1_0.gguf` 13.0 tok/s 4T.
+- [x] `E:\s1-mini-IQ3_S.gguf` 13.0 tok/s 4T (IQ3_S end-to-end).
+- [x] `E:\Qwen2-1.5B-Instruct.IQ1_M.gguf` 5.5 tok/s 4T (IQ1_M end-to-end).
+- [x] `E:\Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` 2.9 tok/s 6T (MoE).
+- [ ] All supported models benchmarked (prefill+decode, same prompt/settings) and recorded.
+- [ ] Unsupported-arch models: phi3/mistral3/bitnet/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
+
+## 14. Optimization loop (per piece)
+For every component above:
+1. baseline (harness)
+2. profile (SHERLOCK/traps)
+3. optimize one change
+4. verify correctness (gateA/selfcheck/unit test)
+5. re-measure before/after
+6. keep only >1.0x measured wins
+7. record evidence in docs/TODO.md + this file
+
+**No component is “done” without a harness number.**
