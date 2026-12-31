@@ -385,3 +385,37 @@ stash A/B on identical prompt+seed, MOKSHA_TRACE_LAYER hash compare, AND
 full-generation text hash compare - a single-position trace is necessary
 but NOT sufficient (it watches one token; in-chunk order bugs hit the
 others).
+
+### 14.6 IQ2_M/IQ3_M mandate: file-level verdict + the real gap (IQ3_S batch) closed (2027-01-01)
+
+User mandate: "IQ2_M / IQ3_M - MODEL NEEDS YOU TO ADD SUPPORT".
+
+Verdict from parsing the actual GGUFs on disk (s1-mini-IQ3_M.gguf,
+Ministral-3-3B-IQ3_M.gguf): IQ2_M and IQ3_M are NOT block formats. They are
+`general.file_type` mixtures (27/29 in gguf constants.py); no block_iq2_m /
+block_iq3_m exists in ggml-common.h (web-verified; local llama.cpp checkout
+predates them). Both files contain ONLY IQ3_S (138/127 tensors), Q5_K
+(attn_v/attn_output/ffn_down), Q6_K (output) - all already implemented.
+So "add IQ3_M support" really means "make the IQ3_S tensors fast", which was
+the weakest prefill component: with no IQ3_S branch in gemm_batch_rows,
+every IQ3_S tensor fell through to B per-token GEMV calls.
+
+Fix: IQ3_S branch in avx2_gemm_batch_rows (commit 73e2dce). The GEMV kernel
+spends its time on ROW data (9-bit index assembly + 512-entry iq3s_grid
+gather + sign expansion); the batch path decodes it once per
+(row, superblock) per 64-token chunk and reuses it across all tokens'
+q8_K activations. Accumulation contract identical to the GEMV kernel
+(maddubs->madd int32, per-sub-block scale, double block accumulation).
+
+Evidence (kernel probe 1024x3072 12T, GFLOP/s):
+- B=1 78 (gemv route, unchanged) | B=8 208 | B=16 238 | B=32 283
+- before (per-token fallthrough): B=8 ~90, B=16 ~118, B=32 ~46 (measured
+  via the phase split, ffn_gemm 1261.7 ms of 256-tok prefill)
+- E2E s1-mini-IQ3_M: 256-tok prefill 97 -> 224 tok/s (+130%); 1725-tok
+  CLI prefill 22.5 -> 100 tok/s; decode 51.8 tok/s unchanged (already at
+  its wall).
+- After the fix the s1-mini phase split moves to: ffn 41.7%, attn 30.1%,
+  qkv 16.9%, wo 9.5% - the next prefill targets are now attn and qkv
+  (both dominated by per-token work), then a Q5_K batch kernel (ffn_down
+  is Q5_K here and uses the Q4_K-structure batch kernel? no - Q5_K has NO
+  batch branch, it also falls through; that is the next kernel to write).
