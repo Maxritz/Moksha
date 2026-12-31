@@ -265,6 +265,59 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
     }
 
     // ------------------------------------------------------------------------
+    // IQ2_XXS: true AVX2 q8_K dot (from scratch, replaces the scalar-decode
+    // fallback). Grid indices are the low bytes of aux32[0] (8 grids per
+    // 32-lane half); 7-bit sign codes expand through ksigns64 (0x00/0xff
+    // bytes) with the xor/sub negate idiom. Dot via maddubs->madd with
+    // scale 2*ls+1 where ls = aux32[1/3] >> 28. Integer part is exact;
+    // block results accumulate in double and the row is scaled by 0.125
+    // (GGML-verified; identical to ref_scalar). Requires k % QK_K == 0 and
+    // x_q8k; block-exact-zero skipping is not applied, matching ref_scalar
+    // for IQ types.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ2_XXS && x_q8k && (k % QK_K) == 0) {
+        const size_t nb = k / QK_K;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq2_xxs*>(w_base + r * row_bytes);
+            double sumf = 0.0;
+            for (size_t i = 0; i < nb; ++i) {
+                const float d = fp16_to_fp32(b[i].d) * x_q8k[i].d;
+                const uint16_t* q2 = b[i].qs;
+                const int8_t*  q8  = x_q8k[i].qs;
+                __m256i sumi1 = _mm256_setzero_si256();
+                __m256i sumi2 = _mm256_setzero_si256();
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 2) {
+                    const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                    uint32_t aux32[4];
+                    std::memcpy(aux32, q2, 4 * sizeof(uint32_t)); q2 += 8;
+                    const uint8_t* aux8 = (const uint8_t*)aux32;
+                    const __m256i q2_1 = _mm256_set_epi64x((long long)iq2xxs_grid[aux8[3]], (long long)iq2xxs_grid[aux8[2]],
+                                                           (long long)iq2xxs_grid[aux8[1]], (long long)iq2xxs_grid[aux8[0]]);
+                    const __m256i q2_2 = _mm256_set_epi64x((long long)iq2xxs_grid[aux8[11]], (long long)iq2xxs_grid[aux8[10]],
+                                                           (long long)iq2xxs_grid[aux8[9]], (long long)iq2xxs_grid[aux8[8]]);
+                    const __m256i s2_1 = _mm256_set_epi64x((long long)ksigns64[(aux32[1] >> 21) & 127], (long long)ksigns64[(aux32[1] >> 14) & 127],
+                                                           (long long)ksigns64[(aux32[1] >>  7) & 127], (long long)ksigns64[(aux32[1] >>  0) & 127]);
+                    const __m256i s2_2 = _mm256_set_epi64x((long long)ksigns64[(aux32[3] >> 21) & 127], (long long)ksigns64[(aux32[3] >> 14) & 127],
+                                                           (long long)ksigns64[(aux32[3] >>  7) & 127], (long long)ksigns64[(aux32[3] >>  0) & 127]);
+                    const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(s2_1, q8_1), s2_1);
+                    const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(s2_2, q8_2), s2_2);
+                    const __m256i dot1  = _mm256_maddubs_epi16(q2_1, q8s_1);
+                    const __m256i dot2  = _mm256_maddubs_epi16(q2_2, q8s_2);
+                    const uint16_t ls1 = (uint16_t)(aux32[1] >> 28);
+                    const uint16_t ls2 = (uint16_t)(aux32[3] >> 28);
+                    sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, _mm256_set1_epi16((short)(2 * ls1 + 1))));
+                    sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, _mm256_set1_epi16((short)(2 * ls2 + 1))));
+                }
+                const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                sumf += 0.125 * (double)d * (double)hsum256_epi32(sum12);
+            }
+            y_out[r] = (float)sumf;
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
     // IQ2_XS: true AVX2 q8_K dot (from scratch, replaces the scalar-decode
     // fallback). Grid indices come from the 9 low bits of each uint16 code;
     // the 7-bit sign code is expanded to 8 sign bits with the popcount-trick
