@@ -245,3 +245,54 @@ repeated): IQ2_XXS aux32 read at stride 4 instead of 8 bytes; IQ3_XXS missing
 `qs` advance across sub-blocks and 0.25 instead of the GGML dequant factor
 0.5 (the dot kernel's 0.25 factor is the dequant factor 0.5 halved by q8_K
 activation quantization — these must not be conflated).
+
+### 14.3 Vulkan kernels verified + benchmarked on the dGPU (2026-12-31)
+
+Context: `moksha-vk-probe` established the UMA gate rejects the RX 6700 XT
+(dGPU, needs iGPU + VK_EXT_external_memory_host), so no Moksha Vulkan kernel
+had ever executed on it. New tool `tools/moksha_vk_gemm_check.cpp` (zero SDK,
+same C-ABI discipline as the probe) builds a plain compute device, and runs
+the real `kMokshaSpirvUmaGemm` SPIR-V module with:
+
+- Queue selection: COMPUTE-only family (flags=0xe on this card = family 1,
+  the async-compute engines), NOT family 0 (0xf, graphics) per user direction
+  "use compute units not the 3D graphics units".
+- SAM/ReBAR zero-copy (user direction; SAM == Resizable BAR): a
+  DEVICE_LOCAL|HOST_VISIBLE|HOST_COHERENT type (t14, flags 0xc7, heap h1 =
+  12,272 MiB) exists on this machine, so the host maps the full 12 GB VRAM
+  and W/X are written directly into it; Y is read straight back. No staging
+  buffers, no copies. `auto` mode picks ReBAR when present; `staging` forces
+  the classic copy path for A/B comparison.
+- Verification vs the gateA-verified KernelTable F32 GEMV (heap-resident
+  copies — never read the uncached BAR from the CPU: that mistake once made
+  the "CPU anchor" take 209 ms for 17 MFLOP because it was timing PCIe BAR
+  reads, not the CPU).
+
+Evidence (RX 6700 XT, RDNA2, api 1.4.315):
+- Verify 256x8x4096: rel 1.78e-06 PASS. 2048x512x4096 (ReBAR): rel 2.85e-06 PASS.
+- GPU 256x8x4096: ~0.8 ms (fixed submit+readback overhead dominates; 32
+  workgroups). 2048x512x4096: 651 ms = 13.2 GFLOP/s = 0.10% of the 13.21
+  TFLOP/s FP32 peak (2560 SP x 2 x 2.581 GHz). CPU anchor 1T: ~38 GFLOP/s
+  (~9% of the 5600X's 883 GFLOP/s all-core AVX2 peak — sane for GEMV).
+- Verdict: the memory path is NOT the bottleneck; the naive
+  one-output-per-workgroup shader is (40 CUs idle, latency-bound). Next GPU
+  step is a tiled GEMM shader (4x4/8x8 output tiles per workgroup, X reused
+  across rows, W reused across tokens), FP16 optional (26.43 TFLOP/s peak).
+
+Vulkan ABI traps recorded (all hit live):
+- `vkEnumeratePhysicalDevices`/`vkCreateDevice`/`vkGetPhysicalDevice*` are
+  INSTANCE-dispatch: vkGetInstanceProcAddr(nullptr, ...) returns NULL for
+  them; must query after vkCreateInstance through the instance handle.
+- `vkGetPhysicalDeviceProperties` writes the FULL ~728 B struct (5x u32 +
+  256 B name + 16 B uuid + ~416 B limits + 20 B sparse). A 276 B "head"
+  struct smashes the stack — symptom appeared at vkDestroyInstance, long
+  after the offending call. Pad the tail (opaque_tail[744]).
+- `VkWriteDescriptorSet` ends with pImageInfo/pBufferInfo/pTexelBufferView
+  (3 pointers), not a single pointer.
+- Device-level lookups need the "vk" prefix: stringized field names give
+  "GetDeviceQueue", the loader wants "vkGetDeviceQueue".
+- sType constants (verified vs SDK 1.4.363.1): SUBMIT_INFO=4,
+  MEMORY_ALLOCATE=5, BUFFER_CREATE=12, SHADER_MODULE=16, PIPELINE_SHADER=18,
+  COMPUTE_PIPELINE=29, PIPELINE_LAYOUT=30, DESC_SET_LAYOUT=32, DESC_POOL=33,
+  DESC_SET_ALLOC=34, WRITE_DESC_SET=35, COMMAND_POOL=39, CMD_BUF_ALLOC=40,
+  CMD_BUF_BEGIN=42, MEMORY_BARRIER=46; descriptor type 7 = STORAGE_BUFFER.
