@@ -619,3 +619,34 @@ attn_batch residual ~196 ms / 4.4M attends = ~44 ns/attend, of which
 ~16 ns is exp (measured by ablation). Next candidates: the exact-ring
 eslot branch mispredict (is_exact flips per position between sink /
 local-ring / compressed), and key_slot_ptr addressing.
+
+### 14.14 attn_batch suspects closed + Q3_K batch GEMM (2027-01-01)
+
+attn ablation level 2 added (MOKSHA_ATTN_ABLATE=2, forced
+is_exact=false in both attend_pos loops, same env-gate instrument
+pattern). Measured (s1-mini 256-tok prefill, attn_batch sub-phase):
+- ABLATE=0 (real):      188.1 ms
+- ABLATE=1 (no softmax): 121.3 ms  -> exp+rescale share ~67 ms
+- ABLATE=2 (no exact):   123.2 ms  -> exact-island share ~65 ms
+
+The two shares are the same size, so the is_exact branch-flip
+misprediction suspect is REFUTED: forcing every attend onto the
+compressed path costs the same as removing all softmax math. The
+exact-island cost is bandwidth (FP16 = 2 B/dim vs compressed
+~0.5 B/dim) - the measured price of the exact-islands accuracy
+design. attn_batch is now fully accounted; no cheap win left there.
+
+Q3_K batch GEMM (d45a159): was a per-token fallthrough to the LUT
+GEMV. Decode-once branch: per (row, superblock) decode the 8
+three-bit weight planes + 16 six-bit scale broadcasts ONCE, per token
+only maddubs/madd/mullo. The B=8 batch-vs-gemv parity gate (Q3_K
+added to gcases) caught one association bug BEFORE commit: batch had
+d*(float)(...)*xb.d, GEMV computes d_full = dw*xb.d first. Fixed ->
+[OK] bit-identical.
+
+Measured (1024x3072 12T): fallthrough 154.7 GF (MOKSHA_NO_Q3K_BATCH=1)
+-> 366.2 GF at B=32 (2.4x). B=8 246, B=16 277. 44/44 ctest, gateA,
+test_iq, selfcheck ALL PASS.
+
+Remaining GEMV fallthroughs: Q2_K, IQ2_*, IQ1_*, TQ*, F16/BF16 done
+earlier, Q1_0/PQ/Q2_0/PTQ (degenerate 1-bit types, low value).
