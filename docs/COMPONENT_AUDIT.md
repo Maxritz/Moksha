@@ -453,3 +453,31 @@ Q6_K batch (5589859) - TWO attempts, the first one failed and is recorded:
 Batch-branch coverage in avx2_gemm_batch_rows now: Q4_K, Q5_K, Q6_K,
 Q8_0, IQ3_S, F16/BF16. Remaining fallthrough: Q2_K, Q3_K, IQ2_*, IQ1_*,
 TQ*, and F32 (still per-token; F32 measured 101-174 GF vs ~560 ref).
+
+### 14.8 Q5_K/Q6_K batch correctness bugs + B=8 parity probe (2027-01-01)
+
+A verification GAP closed: the selfcheck's batch4 gate calls gemv_rows, not
+gemm_batch_rows - so the batch branches from 14.6/14.7 had NO B>1 parity
+check. Added a harness probe: B=8 gemm_batch_rows, every token row compared
+against that token's own B=1 gemv_rows. It caught REAL bugs in committed
+code (2c7685d):
+
+1. Q5_K + Q6_K batch v1: accumulators declared outside the 4-token-group
+   loop -> tokens 0..3 double-summed, tokens 4+ never written. THIS produced
+   MiniCPM5-2B garbage output (zarzarzar...) - a broken model output that
+   the earlier E2E "wins" (+4.7%/+12%) were measured on. Retracted.
+2. Q5_K: min-correction sign flipped (+dmin vs GEMV's negative dmin).
+3. Q6_K: -32*sg*bsums correction broadcast over 4 lanes (4x over-
+   subtraction) + wrong (AVX-VNNI) weight layout.
+4. IQ3_S batch: d*xb.d not rounded through float -> broke bit-exactness.
+
+v3 structure: superblock-outer (decode once for the whole 64-token chunk)
++ per-token accumulator arrays. Kernel 6144x2048 12T: Q5_K B=8 506 /
+B=32 483 GF (was 360); 2048x6144: Q5_K 455, Q6_K 281 (old pre-existing
+Q6_K branch: 184). Discovery: Q6_K ALREADY HAD a decode-once batch branch
+(574e2de era) - the "no batch branch" premise was wrong; honest E2E
+MiniCPM A/B: 66.4 -> 67.7 tok/s (+1.9%), text coherent again.
+
+LESSON (rule 10): every batch kernel needs a B>1 batch-vs-gemv parity gate
+IN THE HARNESS, not just B=1. The B=1 check routes to gemv and cannot see
+the batch branch at all.
