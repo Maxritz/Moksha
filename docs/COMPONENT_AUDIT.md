@@ -178,6 +178,16 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [ ] All supported models benchmarked (prefill+decode, same prompt/settings) and recorded.
 - [ ] Unsupported-arch models: phi3/mistral3/bitnet/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
 
+## 15. External engine references (loom / hrx-system)
+Reference: `C:\Users\rr\Desktop\sources\hrx-system` (ROCm/HRX "Loom": compiler + runtime + `loom-serve`), verified working on this box:
+- `sources\loom-serve-0.3.0\loom-serve.exe` — serves source-defined models over HTTP (`/v1/chat/completions`); fixture-text model verified end-to-end (weights.safetensors generated via fixture `parameters.py --key bias --value 2`, response `bbaabbab`).
+- `sources\amdf-info-0.3.0\amdf-info.exe` — libamdf device probe: detects RX 6700 XT `gfx1031` RDNA2 40 CU via OS driver, **no ROCm SDK needed** (relevant for future GPU path per component).
+- `sources\hrx_loom-0.3.0-py3-none-win_amd64.whl` — Python compiler tools (`loom-compile`, `loom-check`, `loom-run`, ...).
+- x86 packed-dot contract layer (`loom/src/loom/target/arch/x86/packed_dot_contract.*`): models `vector.dot4i<u8s8>` etc. per feature family (AVX512_VNNI / AVX_VNNI / AVX_VNNI_INT8) with exact lane signedness — design reference for Moksha's per-feature GEMV dispatch (`gemv_vnni.cpp` avx2 vs vnni split).
+- Device URIs: `--device=task` (CPU task system), amdgpu/rdna URIs via libamdf for RX 6700 XT.
+- [ ] Compare loom-serve serving ABI (paged history, retained sessions, speculative `draft_depth`) against Moksha server design.
+- [ ] When porting a component to Vulkan/GPU: benchmark loom native amdgpu path vs Moksha Vulkan path on gfx1031.
+
 ## 14. Optimization loop (per piece)
 For every component above:
 1. baseline (harness)

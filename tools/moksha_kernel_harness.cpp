@@ -119,9 +119,18 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
     std::vector<float> yo_e2(n_rows,0.0f);
     opt.gemv_rows(tc.type, weights.data(), x_ext.data(), q8k_n?xq8k_e.data():nullptr, q80_n?xq80_e.data():nullptr, yo_e2.data(), n_rows, k, 0, false);
     double max_det=0.0; for(uint32_t r=0;r<n_rows;r++){ double d=std::fabs((double)yo_e[r]-(double)yo_e2[r]); if(d>max_det) max_det=d; }
+    // batch/row-count parity: 1-row calls vs 4-row batch
+    double max_batch=0.0;
+    if (n_rows >= 4) {
+        std::vector<float> y_batch4(n_rows,0.0f), y_one(n_rows,0.0f);
+        opt.gemv_rows(tc.type, weights.data(), x_ext.data(), q8k_n?xq8k_e.data():nullptr, q80_n?xq80_e.data():nullptr, y_batch4.data(), 4, k, 0, false);
+        for (uint32_t r=0;r<4;r++) opt.gemv_rows(tc.type, weights.data() + (size_t)r*row_bytes, x_ext.data(), q8k_n?xq8k_e.data():nullptr, q80_n?xq80_e.data():nullptr, y_one.data()+r, 1, k, 0, false);
+        for (uint32_t r=0;r<4;r++){ double d=std::fabs((double)y_batch4[r]-(double)y_one[r]); if(d>max_batch) max_batch=d; }
+    }
     const bool pass_det = (max_det == 0.0);
-    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|ext-act|=%g max|det|=%g %s\n", tc.name, max_opt_scalar, max_scalar_ref, max_ext, max_det, (pass&&pass_ext&&pass_det)?"PASS":"FAIL");
-    return pass && pass_ext && pass_det;
+    const bool pass_batch = (max_batch < 1e-3);
+    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|ext-act|=%g max|det|=%g max|batch4|=%g %s\n", tc.name, max_opt_scalar, max_scalar_ref, max_ext, max_det, max_batch, (pass&&pass_ext&&pass_det&&pass_batch)?"PASS":"FAIL");
+    return pass && pass_ext && pass_det && pass_batch;
 }
 
 static Result bench_one(const TypeCase& tc, const moksha::KernelTable& scalar, const moksha::KernelTable& opt,
