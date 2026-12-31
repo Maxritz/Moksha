@@ -209,6 +209,18 @@ if(MSVC)
     target_compile_options(moksha-kernel-harness PRIVATE /EHsc)
 endif()
 
+add_executable(moksha-component-harness tools/moksha_component_harness.cpp)
+target_link_libraries(moksha-component-harness PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-component-harness PRIVATE /EHsc)
+endif()
+
+add_executable(moksha-perf-harness tools/moksha_perf_harness.cpp)
+target_link_libraries(moksha-perf-harness PRIVATE moksha_lib)
+if(MSVC)
+    target_compile_options(moksha-perf-harness PRIVATE /EHsc)
+endif()
+
 add_executable(moksha-serve tools/moksha_serve.cpp)
 target_link_libraries(moksha-serve PRIVATE moksha_lib)
 if(MSVC)
