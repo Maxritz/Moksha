@@ -746,11 +746,18 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
             const float p_t   = std::exp(score - m_new);
 
             if (not_first) {
-                if (any_rot) {
-                    for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
-                }
-                if (any_exact) {
-                    for (uint32_t i = 0; i < vd; ++i) acc_exact[i] *= alpha;
+                // alpha == 1.0f exactly when the score did not raise the
+                // running max (see above) - x*1.0f == x in IEEE, so skipping
+                // the whole vd-wide rescale loop then is bit-identical. In a
+                // prefill chunk the max rarely improves, so this skips the
+                // 8-load/store rescale for most attends.
+                if (alpha != 1.0f) {
+                    if (any_rot) {
+                        for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
+                    }
+                    if (any_exact) {
+                        for (uint32_t i = 0; i < vd; ++i) acc_exact[i] *= alpha;
+                    }
                 }
             }
             if (is_exact) {
@@ -937,11 +944,18 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
             const float p_t   = std::exp(score - m_new);
 
             if (not_first) {
-                if (any_rot) {
-                    for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
-                }
-                if (any_exact) {
-                    for (uint32_t i = 0; i < vd; ++i) acc_exact[i] *= alpha;
+                // alpha == 1.0f exactly when the score did not raise the
+                // running max (see above) - x*1.0f == x in IEEE, so skipping
+                // the whole vd-wide rescale loop then is bit-identical. In a
+                // prefill chunk the max rarely improves, so this skips the
+                // 8-load/store rescale for most attends.
+                if (alpha != 1.0f) {
+                    if (any_rot) {
+                        for (uint32_t i = 0; i < vd; ++i) acc_rot[i] *= alpha;
+                    }
+                    if (any_exact) {
+                        for (uint32_t i = 0; i < vd; ++i) acc_exact[i] *= alpha;
+                    }
                 }
             }
             if (is_exact) {
