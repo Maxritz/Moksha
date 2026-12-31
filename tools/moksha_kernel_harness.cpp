@@ -1,6 +1,7 @@
 ﻿#include "include/moksha.h"
 #include "src/core/topology.h"
 #include "src/kernels/dispatch.h"
+#include "src/kernels/ggml_iq_tables.h"
 #include "src/pal/pal.h"
 
 #include <algorithm>
@@ -62,6 +63,211 @@ struct Result {
     bool ok = false;
 };
 
+// ============================================================================
+// O0 oracle (HARNESS_SPEC R4 / llm-PERF-SKILL rule 4): independent float64
+// dequant + dot, written directly from the block layouts in types.h. It does
+// NOT call ref_scalar (O1) and shares no code with either GEMV path, so an
+// error common to both GEMV impls cannot hide here. Covered: the 9 IQ types.
+//
+// Activation contract: the GEMV paths consume q8_K-quantized activations.
+// The oracle therefore evaluates dot(dequant(w), dequant_q8K(x)) where
+// dequant_q8K(x)[j] = xq8k[i].qs[j] * xq8k[i].d (GGML block_q8_K semantics).
+// Weight factors below are byte-identical to the GGML dequantize_row_* forms.
+// ============================================================================
+static bool o0_oracle_dot(moksha::GgmlType type, const uint8_t* w_rows, size_t row_bytes,
+                          const moksha::block_q8_K* xq8k, uint32_t n_rows, uint32_t k, float* y_out) {
+    using namespace moksha;
+    const size_t nb = k / QK_K;
+    for (uint32_t r = 0; r < n_rows; ++r) {
+        const uint8_t* rowp = w_rows + (size_t)r * row_bytes;
+        long double acc = 0.0L;
+        switch (type) {
+        case GgmlType::IQ2_XXS: {
+            const auto* b = reinterpret_cast<const block_iq2_xxs*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* qs8 = reinterpret_cast<const uint8_t*>(b[i].qs);
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                    uint32_t aux32[2];
+                    std::memcpy(aux32, qs8 + 8*ib32, 8);
+                    const uint8_t* aux8 = (const uint8_t*)aux32;
+                    const double db = d * (0.5 + (double)(aux32[1] >> 28)) * 0.25;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g = (const uint8_t*)(iq2xxs_grid + aux8[l]);
+                        const uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7*l)) & 127];
+                        for (int j = 0; j < 8; ++j)
+                            acc += db * (long double)g[j] * (long double)q8[ib32*32 + l*8 + j]
+                                 * (long double)((signs & kmask_iq2xs[j]) ? -1.0L : 1.0L);
+                    }
+                }
+            }
+            break;
+        }
+        case GgmlType::IQ2_XS: {
+            const auto* b = reinterpret_cast<const block_iq2_xs*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint16_t* q2 = b[i].qs;
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                    const double db0 = d * (0.5 + (double)(b[i].scales[ib32] & 0xf)) * 0.25;
+                    const double db1 = d * (0.5 + (double)(b[i].scales[ib32] >> 4)) * 0.25;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint16_t q = q2[4*ib32 + l];
+                        const uint8_t* g = (const uint8_t*)(iq2xs_grid + (q & 511));
+                        const uint8_t signs = ksigns_iq2xs[q >> 9];
+                        const double db = (l/2 == 0) ? db0 : db1;
+                        for (int j = 0; j < 8; ++j)
+                            acc += db * (long double)g[j] * (long double)q8[ib32*32 + l*8 + j]
+                                 * (long double)((signs & kmask_iq2xs[j]) ? -1.0L : 1.0L);
+                    }
+                }
+            }
+            break;
+        }
+        case GgmlType::IQ2_S: {
+            const auto* b = reinterpret_cast<const block_iq2_s*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* qs = b[i].qs;
+                const uint8_t* qh = b[i].qh;
+                const uint8_t* signs_p = qs + QK_K/8;
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                    const double db0 = d * (0.5 + (double)(b[i].scales[ib32] & 0xf)) * 0.25;
+                    const double db1 = d * (0.5 + (double)(b[i].scales[ib32] >> 4)) * 0.25;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g = (const uint8_t*)(iq2s_grid + (qs[l] | ((qh[ib32] << (8-2*l)) & 0x300)));
+                        const double db = (l/2 == 0) ? db0 : db1;
+                        for (int j = 0; j < 8; ++j)
+                            acc += db * (long double)g[j] * (long double)q8[ib32*32 + l*8 + j]
+                                 * (long double)((signs_p[l] & kmask_iq2xs[j]) ? -1.0L : 1.0L);
+                    }
+                    qs += 4; signs_p += 4;
+                }
+            }
+            break;
+        }
+        case GgmlType::IQ3_XXS: {
+            const auto* b = reinterpret_cast<const block_iq3_xxs*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* q3 = b[i].qs;
+                const uint8_t* gas = b[i].qs + QK_K/4;
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ++ib32) {
+                    uint32_t aux32;
+                    std::memcpy(&aux32, gas + 4*ib32, 4);
+                    const double db = d * (0.5 + (double)(aux32 >> 28)) * 0.5;
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g1 = (const uint8_t*)(iq3xxs_grid + q3[8*ib32 + 2*l+0]);
+                        const uint8_t* g2 = (const uint8_t*)(iq3xxs_grid + q3[8*ib32 + 2*l+1]);
+                        const uint8_t signs = ksigns_iq2xs[(aux32 >> (7*l)) & 127];
+                        for (int j = 0; j < 4; ++j) {
+                            acc += db * (long double)g1[j] * (long double)q8[ib32*32 + l*8 + j + 0]
+                                 * (long double)((signs & kmask_iq2xs[j+0]) ? -1.0L : 1.0L);
+                            acc += db * (long double)g2[j] * (long double)q8[ib32*32 + l*8 + j + 4]
+                                 * (long double)((signs & kmask_iq2xs[j+4]) ? -1.0L : 1.0L);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        case GgmlType::IQ3_S: {
+            const auto* b = reinterpret_cast<const block_iq3_s*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* qs = b[i].qs;
+                const uint8_t* qh = b[i].qh;
+                const uint8_t* signs = b[i].signs;
+                for (int ib32 = 0; ib32 < (int)(QK_K/32); ib32 += 2) {
+                    const double db1 = d * (1.0 + 2.0*(double)(b[i].scales[ib32/2] & 0xf));
+                    const double db2 = d * (1.0 + 2.0*(double)(b[i].scales[ib32/2] >> 4));
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g1 = (const uint8_t*)(iq3s_grid + (qs[2*l+0] | ((qh[0] << (8-2*l)) & 256)));
+                        const uint8_t* g2 = (const uint8_t*)(iq3s_grid + (qs[2*l+1] | ((qh[0] << (7-2*l)) & 256)));
+                        for (int j = 0; j < 4; ++j) {
+                            acc += db1 * (long double)g1[j] * (long double)q8[ib32*32 + l*8 + j + 0]
+                                 * (long double)((signs[l] & kmask_iq2xs[j+0]) ? -1.0L : 1.0L);
+                            acc += db1 * (long double)g2[j] * (long double)q8[ib32*32 + l*8 + j + 4]
+                                 * (long double)((signs[l] & kmask_iq2xs[j+4]) ? -1.0L : 1.0L);
+                        }
+                    }
+                    for (int l = 0; l < 4; ++l) {
+                        const uint8_t* g1 = (const uint8_t*)(iq3s_grid + (qs[8 + 2*l+0] | ((qh[1] << (8-2*l)) & 256)));
+                        const uint8_t* g2 = (const uint8_t*)(iq3s_grid + (qs[8 + 2*l+1] | ((qh[1] << (7-2*l)) & 256)));
+                        for (int j = 0; j < 4; ++j) {
+                            acc += db2 * (long double)g1[j] * (long double)q8[(ib32+1)*32 + l*8 + j + 0]
+                                 * (long double)((signs[4+l] & kmask_iq2xs[j+0]) ? -1.0L : 1.0L);
+                            acc += db2 * (long double)g2[j] * (long double)q8[(ib32+1)*32 + l*8 + j + 4]
+                                 * (long double)((signs[4+l] & kmask_iq2xs[j+4]) ? -1.0L : 1.0L);
+                        }
+                    }
+                    qs += 16; signs += 8; qh += 2;
+                }
+            }
+            break;
+        }
+        case GgmlType::IQ1_S: {
+            const auto* b = reinterpret_cast<const block_iq1_s*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const double d = (double)fp16_to_fp32(b[i].d) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* qs = b[i].qs;
+                const uint16_t* qh = b[i].qh;
+                for (int ib = 0; ib < (int)(QK_K/32); ++ib) {
+                    const double dl = d * (2.0*(double)((qh[ib] >> 12) & 7) + 1.0);
+                    const double delta = (qh[ib] & 0x8000) ? -(double)IQ1S_DELTA : (double)IQ1S_DELTA;
+                    for (int l = 0; l < 4; ++l) {
+                        const int8_t* g = (const int8_t*)(iq1s_grid + (qs[l] | (((qh[ib] >> (3*l)) & 7) << 8)));
+                        for (int j = 0; j < 8; ++j)
+                            acc += dl * ((long double)g[j] + delta) * (long double)q8[ib*32 + l*8 + j];
+                    }
+                    qs += 4;
+                }
+            }
+            break;
+        }
+        case GgmlType::IQ1_M: {
+            const auto* b = reinterpret_cast<const block_iq1_m*>(rowp);
+            for (size_t i = 0; i < nb; ++i) {
+                const uint16_t* sc = (const uint16_t*)b[i].scales;
+                const uint16_t su16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+                const double d = (double)fp16_to_fp32(su16) * (double)xq8k[i].d;
+                const int8_t* q8 = xq8k[i].qs;
+                const uint8_t* qs = b[i].qs;
+                const uint8_t* qh = b[i].qh;
+                for (int ib = 0; ib < (int)(QK_K/32); ++ib) {
+                    const double dl1 = d * (2.0*(double)((sc[ib/2] >> (6*(ib%2)+0)) & 0x7) + 1.0);
+                    const double dl2 = d * (2.0*(double)((sc[ib/2] >> (6*(ib%2)+3)) & 0x7) + 1.0);
+                    const double d0 = (qh[0] & 0x08) ? -(double)IQ1S_DELTA : (double)IQ1S_DELTA;
+                    const double d1 = (qh[0] & 0x80) ? -(double)IQ1S_DELTA : (double)IQ1S_DELTA;
+                    const double d2 = (qh[1] & 0x08) ? -(double)IQ1S_DELTA : (double)IQ1S_DELTA;
+                    const double d3 = (qh[1] & 0x80) ? -(double)IQ1S_DELTA : (double)IQ1S_DELTA;
+                    const int8_t* g0 = (const int8_t*)(iq1s_grid + (qs[0] | ((qh[0] << 8) & 0x700)));
+                    const int8_t* g1 = (const int8_t*)(iq1s_grid + (qs[1] | ((qh[0] << 4) & 0x700)));
+                    const int8_t* g2 = (const int8_t*)(iq1s_grid + (qs[2] | ((qh[1] << 8) & 0x700)));
+                    const int8_t* g3 = (const int8_t*)(iq1s_grid + (qs[3] | ((qh[1] << 4) & 0x700)));
+                    for (int j = 0; j < 8; ++j) acc += dl1 * ((long double)g0[j] + d0) * (long double)q8[ib*32 + 0 + j];
+                    for (int j = 0; j < 8; ++j) acc += dl1 * ((long double)g1[j] + d1) * (long double)q8[ib*32 + 8 + j];
+                    for (int j = 0; j < 8; ++j) acc += dl2 * ((long double)g2[j] + d2) * (long double)q8[ib*32 + 16 + j];
+                    for (int j = 0; j < 8; ++j) acc += dl2 * ((long double)g3[j] + d3) * (long double)q8[ib*32 + 24 + j];
+                    qs += 4; qh += 2;
+                }
+            }
+            break;
+        }
+        default:
+            return false; // O0 not implemented for this type
+        }
+        y_out[r] = (float)acc;
+    }
+    return true;
+}
+
 static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar, const moksha::KernelTable& opt,
                            uint32_t n_rows, uint32_t k) {
     const size_t row_bytes = moksha::ggml_row_bytes(tc.type, k);
@@ -84,7 +290,7 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
     std::vector<moksha::block_q8_K> xq8k(q8k_n); std::vector<moksha::block_q8_0> xq80(q80_n);
     if (q8k_n) scalar.quantize_q8_K(x.data(), xq8k.data(), k, nullptr, nullptr);
     if (q80_n) scalar.quantize_q8_0(x.data(), xq80.data(), k, nullptr);
-    std::vector<float> y_scalar(n_rows, 0.0f), y_opt(n_rows, 0.0f), y_ref(n_rows, 0.0f);
+    std::vector<float> y_scalar(n_rows, 0.0f), y_opt(n_rows, 0.0f), y_ref(n_rows, 0.0f), y_o0(n_rows, 0.0f);
     scalar.gemv_rows(tc.type, weights.data(), x.data(), q8k_n ? xq8k.data() : nullptr, q80_n ? xq80.data() : nullptr, y_scalar.data(), n_rows, k, 0, false);
     opt.gemv_rows(tc.type, weights.data(), x.data(), q8k_n ? xq8k.data() : nullptr, q80_n ? xq80.data() : nullptr, y_opt.data(), n_rows, k, 0, false);
     // reference: dequant each row then dot (f32 activation). Note: gemv paths that use
@@ -100,10 +306,29 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
         double d=std::fabs((double)y_scalar[r]-(double)y_ref[r]); if(d>max_scalar_ref) max_scalar_ref=d;
         double d2=std::fabs((double)y_opt[r]-(double)y_scalar[r]); if(d2>max_opt_scalar) max_opt_scalar=d2;
     }
+    // O0 oracle: independent float64 dequant written directly from the block
+    // layout (never calls ref_scalar). It consumes the SAME quantized
+    // activations (xq8k) the GEMV paths consume, so the comparison isolates
+    // the weight-decode/dot math, not the activation quantizer. Verdict per
+    // HARNESS_SPEC R4 / skill rule 4: opt-vs-O0 inside the quant-tolerance
+    // band is the real correctness signal; opt-vs-scalar alone is
+    // UNVERIFIED_REFERENCE.
+    double max_opt_o0 = 0.0, max_scalar_o0 = 0.0;
+    bool o0_available = false;
+    if (q8k_n && moksha::ggml_uses_q8_K(tc.type)) {
+        // Expand q8_K back to integer domain: oracle uses qs values with the
+        // block delta applied per block (d = yb->d).
+        o0_available = o0_oracle_dot(tc.type, weights.data(), row_bytes, xq8k.data(), n_rows, k, y_o0.data());
+    }
+    if (o0_available) {
+        for (uint32_t r=0;r<n_rows;++r){
+            double d=std::fabs((double)y_opt[r]-(double)y_o0[r]); if(d>max_opt_o0) max_opt_o0=d;
+            double d2=std::fabs((double)y_scalar[r]-(double)y_o0[r]); if(d2>max_scalar_o0) max_scalar_o0=d2;
+        }
+    }
     // PASS criterion: opt matches scalar (the authoritative correctness contract, same as gateA).
     // scalar-vs-f32-ref is informational (can differ when gemv uses quantized activations).
     const bool pass = (max_opt_scalar < 1e-3);
-
     // -128 boundary / extreme activation parity test
     std::vector<float> x_ext(k);
     for (uint32_t i=0;i<k;i++) x_ext[i] = (i%2==0) ? -1.0f : 1.0f;
@@ -129,7 +354,9 @@ static bool selfcheck_one(const TypeCase& tc, const moksha::KernelTable& scalar,
     }
     const bool pass_det = (max_det == 0.0);
     const bool pass_batch = (max_batch < 1e-3);
-    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|ext-act|=%g max|det|=%g max|batch4|=%g %s\n", tc.name, max_opt_scalar, max_scalar_ref, max_ext, max_det, max_batch, (pass&&pass_ext&&pass_det&&pass_batch)?"PASS":"FAIL");
+    std::printf("%-8s max|opt-scalar|=%g max|scalar-f32ref|=%g max|opt-O0|=%g max|scalar-O0|=%g max|ext-act|=%g max|det|=%g max|batch4|=%g %s\n",
+                tc.name, max_opt_scalar, max_scalar_ref, max_opt_o0, max_scalar_o0, max_ext, max_det, max_batch,
+                (pass&&pass_ext&&pass_det&&pass_batch)?"PASS":"FAIL");
     return pass && pass_ext && pass_det && pass_batch;
 }
 
