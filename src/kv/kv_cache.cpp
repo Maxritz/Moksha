@@ -3,6 +3,7 @@
 #include "src/core/topology.h"
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -706,6 +707,15 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
         float m_prev = -1e30f;
         float l_prev = 0.0f;
 
+        // SHERLOCK attn ablation (MOKSHA_ATTN_ABLATE=1): replace the score
+        // softmax math with m_prev (a constant) and the value madd weight
+        // with 1.0f. Identical loop structure, different math cost. The
+        // DELTA vs the un-ablated run measures the exp+rescale share of the
+        // per-attend cost; the remainder is dot + slot math + madd.
+        // Instrument only - the engine must never run with this set.
+        static const int kAblate =
+            std::getenv("MOKSHA_ATTN_ABLATE") ? std::atoi(std::getenv("MOKSHA_ATTN_ABLATE")) : 0;
+
         auto attend_pos = [&](uint32_t t, bool not_first) noexcept {
             const bool is_exact = self->use_exact_islands_ && (aslot >= 0) &&
                                   ((t < kExactSinkSlots) || ((c->seq_pos - t) < kExactLocalWindow));
@@ -734,6 +744,7 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
                 v_ptr                = self->val_slot_ptr(c->layer, rpos, kh);
                 score                = dot_rotated_q_key(self->k_mode_, q_rot, q_q8, k_ptr, kd) * inv_sq;
             }
+            if (kAblate) score = m_prev;
 
             const float m_new = (score > m_prev) ? score : m_prev;
             // alpha = exp(m_prev - m_new) is 1.0f exactly when the score did
@@ -912,6 +923,13 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
         float m_prev = -1e30f;
         float l_prev = 0.0f;
 
+        // SHERLOCK attn ablation (MOKSHA_ATTN_ABLATE=1): same instrument as
+        // the single-token path above - constant score/weight removes the
+        // softmax math cost; the delta vs un-ablated measures the
+        // exp+rescale share of attn_batch.
+        static const int kAblate =
+            std::getenv("MOKSHA_ATTN_ABLATE") ? std::atoi(std::getenv("MOKSHA_ATTN_ABLATE")) : 0;
+
         auto attend_pos = [&](uint32_t t, bool not_first) noexcept {
             const bool is_exact = self->use_exact_islands_ && (aslot >= 0) &&
                                   ((t < kExactSinkSlots) || ((seq_pos - t) < kExactLocalWindow));
@@ -932,6 +950,7 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                 v_ptr                = self->val_slot_ptr(c->layer, rpos, kh);
                 score                = dot_rotated_q_key(self->k_mode_, q_rot, q_q8, k_ptr, kd) * inv_sq;
             }
+            if (kAblate) score = m_prev;
 
             const float m_new = (score > m_prev) ? score : m_prev;
             // alpha = exp(m_prev - m_new) is 1.0f exactly when the score did
@@ -959,10 +978,10 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                 }
             }
             if (is_exact) {
-                madd_rotated_value(MOKSHA_KV_FP16, p_t, v_ptr, vd, acc_exact);
+                madd_rotated_value(MOKSHA_KV_FP16, kAblate ? 1.0f : p_t, v_ptr, vd, acc_exact);
                 any_exact = true;
             } else {
-                madd_rotated_value(self->v_mode_, p_t, v_ptr, vd, acc_rot);
+                madd_rotated_value(self->v_mode_, kAblate ? 1.0f : p_t, v_ptr, vd, acc_rot);
                 any_rot = true;
             }
 

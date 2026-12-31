@@ -448,6 +448,19 @@ MOKSHA_KV_AVX2 float avx2_dot_fp16(const float* q_f32, const uint16_t* kh, uint3
     return sum;
 }
 
+// F16C fp32->fp16 store: 8 lanes per cvtps_ph, round-to-nearest-even =
+// the scalar fp32_to_fp16 rounding. Used by encode_rotated_kv's FP16 path
+// (K/V store hot loop, SHERLOCK attn kv_store phase).
+MOKSHA_KV_AVX2 void encode_fp16_f16c(const float* src, uint32_t head_dim, uint16_t* dst) noexcept {
+    uint32_t i = 0;
+    for (; i + 8 <= head_dim; i += 8) {
+        const __m256 v  = _mm256_loadu_ps(src + i);
+        const __m128i h = _mm256_cvtps_ph(v, _MM_FROUND_TO_NEAREST_INT);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), h);
+    }
+    for (; i < head_dim; ++i) dst[i] = fp32_to_fp16(src[i]);
+}
+
 MOKSHA_KV_AVX2 void avx2_madd_fp16(float weight, const uint16_t* vh, uint32_t head_dim, float* acc) noexcept {
     const __m256 vw = _mm256_set1_ps(weight);
     uint32_t i = 0;
@@ -755,6 +768,20 @@ void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_
                        void* dst, bool is_key_for_qjl) noexcept {
     if (mode == MOKSHA_KV_FP16 || (head_dim % 32 != 0)) {
         auto* out = static_cast<uint16_t*>(dst);
+        // F16C path (SHERLOCK attn: kv_store was 13.5us per token-layer,
+        // dominated by this scalar fp32_to_fp16 loop over every K/V store).
+        // _mm256_cvtps_ph with default rounding = round-to-nearest-even,
+        // the same rounding as the scalar path, 8 lanes per op.
+        static const bool kHasF16c =
+#if defined(__x86_64__) || defined(_M_X64)
+            detect_cpu_features().has_f16c;
+#else
+            false;
+#endif
+        if (kHasF16c) {
+            encode_fp16_f16c(r_vec, head_dim, out);
+            return;
+        }
         for (uint32_t i = 0; i < head_dim; ++i) out[i] = fp32_to_fp16(r_vec[i]);
         return;
     }
@@ -922,10 +949,18 @@ void decode_rotated_kv(moksha_kv_mode_t mode, const void* src, uint32_t head_dim
 float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,
                         const block_q8_0* q_rot_q8, const void* k_compressed,
                         uint32_t head_dim) noexcept {
+    // Cached once: detect_cpu_features() is a cross-TU call with a
+    // thread-safe-static guard, and this dispatch runs PER ATTEND from the
+    // attention inner loop (up to 2 calls here + 2 in madd_rotated_value
+    // per attend measured at ~43 ns/attend in the s1-mini attn_batch
+    // phase). Same flags, same branch, every call - so a function-local
+    // static is semantically identical and takes the call off the hot path.
+    static const bool kHasAvx2   = detect_cpu_features().has_avx2;
+    static const bool kHasF16c   = detect_cpu_features().has_f16c;
     if (mode == MOKSHA_KV_FP16 || (head_dim % 32 != 0)) {
         const auto* kh = static_cast<const uint16_t*>(k_compressed);
 #if defined(__x86_64__) || defined(_M_X64)
-        if (detect_cpu_features().has_avx2 && detect_cpu_features().has_f16c) {
+        if (kHasAvx2 && kHasF16c) {
             return avx2_dot_fp16(q_rot_f32, kh, head_dim);
         }
 #elif (defined(__aarch64__) || defined(_M_ARM64)) && !defined(_MSC_VER)
@@ -937,7 +972,7 @@ float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,
     }
 
 #if defined(__x86_64__) || defined(_M_X64)
-    if (detect_cpu_features().has_avx2) {
+    if (kHasAvx2) {
         if (q_rot_q8 && mode == MOKSHA_KV_ROTO4) {
             return avx2_dot_roto4(q_rot_q8, static_cast<const BlockRoto4*>(k_compressed), head_dim / 32);
         }
@@ -999,10 +1034,14 @@ float dot_rotated_q_key(moksha_kv_mode_t mode, const float* q_rot_f32,
 
 void madd_rotated_value(moksha_kv_mode_t mode, float weight, const void* v_compressed,
                         uint32_t head_dim, float* acc_rot) noexcept {
+    // Same per-attend dispatch cost as dot_rotated_q_key (see there): cache
+    // the flags in function-local statics, semantically identical.
+    static const bool kHasAvx2 = detect_cpu_features().has_avx2;
+    static const bool kHasF16c = detect_cpu_features().has_f16c;
     if (mode == MOKSHA_KV_FP16 || (head_dim % 32 != 0)) {
         const auto* vh = static_cast<const uint16_t*>(v_compressed);
 #if defined(__x86_64__) || defined(_M_X64)
-        if (detect_cpu_features().has_avx2 && detect_cpu_features().has_f16c) {
+        if (kHasAvx2 && kHasF16c) {
             avx2_madd_fp16(weight, vh, head_dim, acc_rot);
             return;
         }
@@ -1014,7 +1053,7 @@ void madd_rotated_value(moksha_kv_mode_t mode, float weight, const void* v_compr
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
-    if (detect_cpu_features().has_avx2) {
+    if (kHasAvx2) {
         if (mode == MOKSHA_KV_ROTO4) {
             avx2_madd_roto4(weight, static_cast<const BlockRoto4*>(v_compressed), head_dim / 32, acc_rot);
             return;
