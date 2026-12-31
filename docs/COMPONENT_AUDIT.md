@@ -561,3 +561,27 @@ Ceiling analysis: at B=32 the aggregate weight traffic is B/4 x W =
 ~400 GB/s from L3 - the kernel is now L3-bandwidth-bound, not
 latency-bound. Further gains need weight-stream overlap or smaller
 re-read factors with wider register budgets (AVX-512 class).
+
+### 14.12 attention alpha==1 rescale-skip (2027-01-01)
+
+Second bit-exact win on the attn_batch hot path (1e3d1cd). The
+vd-wide acc_rot/acc_exact rescale loop (`acc[i] *= alpha`) runs on
+every attend after the first, but alpha == 1.0f exactly when the score
+does not raise the running max (m_prev == m_new) - and x*1.0f == x in
+IEEE, so skipping the whole loop then is bit-identical. Same condition
+as the 6665936 exp-skip; together they remove exp + rescale from the
+majority of attends.
+
+Evidence: attn_batch sub-phase 235.2 -> 189.2 ms (-20%, s1-mini
+256-tok prefill). s1-mini CLI prefill 108.4 -> 119.4 tok/s (+10%),
+24-tok gen hash-identical vs frozen pre-change binary
+(moksha_ref_resc.exe). MiniCPM5-2B 43.7 -> 46.4 tok/s (+6%),
+hash-identical. Both attention paths. 44/44 ctest, gateA, test_iq,
+selfcheck ALL PASS.
+
+attn_batch residual now ~189 ms / 4.4M attends = ~43 ns/attend.
+Remaining per-attend cost: the per-attend k_mode_ dispatch inside
+dot_rotated_q_key + madd_rotated_value, and the ring-slot pointer
+arithmetic (pos_slot_of/exact_k_ptr_seq per attend). Hoisting the
+mode dispatch to a per-head function pointer (set once per head-task,
+not per attend) is the next candidate.
