@@ -1068,36 +1068,80 @@ MOKSHA_TARGET_AVX2 void avx2_gemv_rows(GgmlType w_type, const void* MOKSHA_RESTR
         if (w_type == GgmlType::Q5_K) {
             const auto* wb = reinterpret_cast<const block_q5_K*>(wr);
             const size_t nb = k / 256;
-            const __m256i bit4_val = _mm256_set1_epi8(16);
-            float total = 0.0f;
+            static constexpr uint32_t kmask1 = 0x3f3f3f3f;
+            static constexpr uint32_t kmask2 = 0x0f0f0f0f;
+            static constexpr uint32_t kmask3 = 0x03030303;
+            const __m256i m4   = _mm256_set1_epi8(0xF);
+            const __m128i mzero = _mm_setzero_si128();
+            const __m256i mone = _mm256_set1_epi8(1);
+            __m256 acc = _mm256_setzero_ps();
+            float summs = 0.0f;
+            uint32_t utmp[4];
             for (size_t b = 0; b < nb; ++b) {
                 if (b < 64 && ((exact_zero_mask >> b) & 1ULL)) continue;
-                const float d    = fp16_to_fp32(wb[b].d) * x_q8k[b].d;
-                const float dmin = fp16_to_fp32(wb[b].dmin) * x_q8k[b].d;
-                const __m256i qhv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qh));
-                int32_t sum_sc = 0, sum_min = 0;
-                for (int chunk = 0; chunk < 4; ++chunk) {
-                    uint8_t sc0, m0, sc1, m1;
-                    unpack_k4_sc_min(2 * chunk + 0, wb[b].scales, &sc0, &m0);
-                    unpack_k4_sc_min(2 * chunk + 1, wb[b].scales, &sc1, &m1);
-                    const __m256i qp = load256_maybe_stream(wb[b].qs + chunk * 32, is_cold_stream);
-                    const __m256i m_u0 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk)));
-                    const __m256i m_u1 = _mm256_set1_epi8(static_cast<char>(1u << (2 * chunk + 1)));
-                    const __m256i h0 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qhv, m_u0), m_u0), bit4_val);
-                    const __m256i h1 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(qhv, m_u1), m_u1), bit4_val);
-                    const __m256i w0 = _mm256_or_si256(_mm256_and_si256(qp, low_mask), h0);
-                    const __m256i w1 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(qp, 4), low_mask), h1);
-                    const __m256i x0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64));
-                    const __m256i x1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].qs + chunk * 64 + 32));
-                    const int32_t dot0 = hsum256_epi32(avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w0, x0));
-                    const int32_t dot1 = hsum256_epi32(avx2_dpbusd_u6_s8(_mm256_setzero_si256(), w1, x1));
-                    sum_sc  += sc0 * dot0 + sc1 * dot1;
-                    sum_min += m0 * (x_q8k[b].bsums[4 * chunk + 0] + x_q8k[b].bsums[4 * chunk + 1]) +
-                               m1 * (x_q8k[b].bsums[4 * chunk + 2] + x_q8k[b].bsums[4 * chunk + 3]);
+                const float d    = x_q8k[b].d * fp16_to_fp32(wb[b].d);
+                const float dmin = -x_q8k[b].d * fp16_to_fp32(wb[b].dmin);
+
+                // 12 scale bytes -> 8 scales (low 128 of mins_and_scales) +
+                // 8 mins (high 128), one vector decode as in GGML x86 quants.c.
+                std::memcpy(utmp, wb[b].scales, 12);
+                utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
+                const uint32_t uaux = utmp[1] & kmask1;
+                utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
+                utmp[2] = uaux;
+                utmp[0] &= kmask1;
+                const __m256i mins_and_scales =
+                    _mm256_cvtepu8_epi16(_mm_set_epi32((int)utmp[3], (int)utmp[2], (int)utmp[1], (int)utmp[0]));
+
+                // min correction: dmin * sum(min_j * sum16(x)_j) in one madd.
+                const __m256i q8sums = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q8k[b].bsums));
+                const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0),
+                                                   _mm256_extracti128_si256(q8sums, 1));
+                const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
+                const __m128i hsum = _mm_hadd_epi32(_mm_hadd_epi32(prod, mzero), mzero);
+                summs += dmin * (float)_mm_extract_epi32(hsum, 0);
+
+                const __m128i sc128 = _mm256_extracti128_si256(mins_and_scales, 0);
+                const __m256i scales = _mm256_set_m128i(sc128, sc128);
+
+                const __m256i hbits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(wb[b].qh));
+                __m256i hmask = mone;
+                __m256i sumi = _mm256_setzero_si256();
+                const uint8_t* q5 = wb[b].qs;
+                const int8_t* q8 = x_q8k[b].qs;
+                int bit = 0;
+                for (int j = 0; j < 4; ++j) {
+                    const __m256i scale_0 = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2*j+0));
+                    const __m256i scale_1 = _mm256_shuffle_epi8(scales, scale_shuffle_k4(2*j+1));
+                    const __m256i q5bits = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q5)); q5 += 32;
+
+                    const __m256i q5l_0 = _mm256_and_si256(q5bits, m4);
+                    const __m256i q5h_0 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
+                    const __m256i q5_0  = _mm256_add_epi8(q5l_0, q5h_0);
+                    hmask = _mm256_slli_epi16(hmask, 1);
+
+                    const __m256i q5l_1 = _mm256_and_si256(_mm256_srli_epi16(q5bits, 4), m4);
+                    const __m256i q5h_1 = _mm256_slli_epi16(_mm256_srli_epi16(_mm256_and_si256(hbits, hmask), bit++), 4);
+                    const __m256i q5_1  = _mm256_add_epi8(q5l_1, q5h_1);
+                    hmask = _mm256_slli_epi16(hmask, 1);
+
+                    const __m256i q8_0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8)); q8 += 32;
+                    const __m256i q8_1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q8)); q8 += 32;
+
+                    __m256i p16_0 = _mm256_maddubs_epi16(q5_0, q8_0);
+                    __m256i p16_1 = _mm256_maddubs_epi16(q5_1, q8_1);
+                    p16_0 = _mm256_madd_epi16(scale_0, p16_0);
+                    p16_1 = _mm256_madd_epi16(scale_1, p16_1);
+                    sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
                 }
-                total += d * static_cast<float>(sum_sc) - dmin * static_cast<float>(sum_min);
+                acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc);
             }
-            y_out[r] = total;
+            const __m128 lo = _mm256_castps256_ps128(acc);
+            const __m128 hi = _mm256_extractf128_ps(acc, 1);
+            __m128 s = _mm_add_ps(lo, hi);
+            s = _mm_hadd_ps(s, s);
+            s = _mm_hadd_ps(s, s);
+            y_out[r] = _mm_cvtss_f32(s) + summs;
             continue;
         }
 
