@@ -21,14 +21,14 @@ Each stage has:
 - **Input contract** (what it consumes)
 - **Output contract** (what it produces)
 - **Reference implementation** (known-correct baseline for that stage)
-- **Candidate implementations** (any backend/impl; examples: scalar, SIMD, GPU, accelerator, external runtime — not limited to any one)
+- **Candidate implementations** (any backend/impl; not limited to any one)
 - **Harness case** (fixed inputs/seeds/model slice)
 - **JTAG/probe points** (named measurement points, backend-agnostic)
 
 ## Piece interface
 
 ```text
-moksha-harness --stage C --component gemv --quant q4_k --impl avx2 --baseline scalar --case 256x4096 --threads 4
+moksha-harness --stage C --component gemv --quant q4_k --impl scalar --case 256x4096 --threads 4
 ```
 
 Rules:
@@ -36,38 +36,37 @@ Rules:
 - Same input -> measure perf.
 - Any backend can be plugged in as `impl=<name>`; no pipeline rewrite.
 - Candidate runs with existing upstream/downstream pieces: `A(existing) -> B(existing) -> C(new) -> D(existing)`.
-- Workflow is per component: baseline impl -> candidate impl(s) -> keep fastest correct -> next component. (CPU/GPU/other are just impl names.)
+- Per component: baseline impl -> candidate impl(s) -> keep fastest correct -> next component.
 
-## Required metrics (every run)
+## Piece contract (required)
+
+Every piece implements:
+- `describe()` — name, stage, component, impl, supported quants/layouts, limits.
+- `prepare(case)` — allocate/bind/compile; report setup cost separately.
+- `run(case, input, output)` — execute.
+- `verify(output, reference, tolerance)` — correctness.
+- `measure(probes)` — emit JTAG records.
+
+Perf numbers are invalid unless verify passes.
+
+## Metrics (required every run)
 
 Correctness:
 - max abs diff / cosine / exact-match / token match
-- PASS/FAIL
+- PASS/FAIL + tolerance mode
 
 Performance:
-- wall time ns/us/ms
+- wall time ns/us/ms (median/min/p95, warmup excluded)
 - throughput (GB/s, elems/s, tok/s)
 - bytes read/written
 - calls/dispatches/tiles/streams
-- threads
+- threads / affinity
 - prefill tok/s, decode tok/s, ms/token (model runs)
 
 Resources:
 - arena/RSS bytes
-- Vulkan device/queue/dispatch/memory (when used)
-
-## Report row
-
-```text
-stage component impl case threads time_us throughput bytes calls streams max_diff verdict
-```
-
-Before/after:
-
-```text
-baseline=scalar candidate=avx2 speedup=4.2x max_diff=1e-5 PASS
-upstream_share=... downstream_share=... bottleneck=...
-```
+- transfer bytes (host<->device)
+- device/queue/dispatch counts (GPU/accelerator)
 
 ## JTAG / probe points (global)
 
@@ -86,25 +85,53 @@ upstream_share=... downstream_share=... bottleneck=...
 | J-SAMPLE | tokenizer/sampler | tokens/s, us/token, determinism |
 | J-TP | threadpool | dispatch count, wait/futex, barrier us, idle us |
 | J-STEP | decode/prefill step | prefill tok/s, decode tok/s, ms/token, per-stage % |
-| J-VK | Vulkan | init, device, pipeline, dispatch, bytes, us, correctness vs CPU |
+| J-MEM | alloc/copy/transfer | bytes, us, src/dst kind |
+| J-VK | GPU/accelerator | init, device, pipeline, dispatch, bytes, us, correctness vs CPU |
 
----
+Probe record schema: `{name, stage, component, impl, case, bytes_in, bytes_out, calls, ns, checksum, aux}`.
+
+## Case model (deterministic)
+
+Each case declares:
+- `id`, `stage`, `component`, `quant/model`
+- generator: seed, shape, distribution, alignment
+- reference impl
+- tolerance: `exact | abs:<e> | ulp:<n> | cosine:<min> | token_equal`
+- accepted layouts/conversions (conversions are measured stages)
+- warmup runs, measured runs
+
+## Report
+
+Row:
+
+```text
+stage component impl case threads time_us throughput bytes calls streams max_diff verdict
+```
+
+Before/after:
+
+```text
+baseline=scalar candidate=avx2 speedup=4.2x max_diff=1e-5 PASS
+upstream_share=... downstream_share=... bottleneck=...
+```
+
+The report must answer: **Is it correct? Is it faster? Where did time go? Which upstream/downstream stage now limits it?**
 
 ## Component-wise sections (what to test)
 
 ### 1. PAL / platform
 Components: `pal.h`, `pal_windows.cpp`, `pal_linux.cpp`, `pal_android.cpp`
-- JTAG: J-LOAD/J-TP support.
-- Test: monotonic_ns resolution+overhead; aligned alloc/free; file open/map/read/close; futex wait/wake latency; thread yield/sleep accuracy.
+- JTAG: J-LOAD, J-TP, J-MEM.
+- Test: monotonic_ns resolution/overhead; aligned alloc/free; file open/map/read/close; futex wait/wake latency; thread yield/sleep accuracy.
 - Inputs: buffer sizes 4KB..256MB, thread counts 1..12.
 - Pass: correct alignment, no leaks, monotonic clock, stable latency numbers.
 
 ### 2. Core types/topology/threadpool/arena
 Components: `types.h`, `topology.cpp`, `threadpool.cpp`, `arena.cpp`, `telemetry.cpp`, `route_digest.cpp`
-- JTAG: J-TP, J-PLAN.
+- JTAG: J-TP, J-PLAN, J-MEM.
 - Test: fp16/bf16 roundtrip; ggml_row_bytes for all types; CPU feature detect; threadpool empty-task dispatch, barrier, scaling; arena alloc/reset/freeze/peak.
 - Metrics: ns/op, us/dispatch, waits/token, bytes/arena.
-- Pass: exact type sizes, correct CPU flags, no deadlock, linear/expected scaling.
+- Pass: exact type sizes, correct CPU flags, no deadlock, expected scaling.
 
 ### 3. Config/binding
 Component: `binder.cpp`
@@ -131,25 +158,16 @@ Components: `tokenizer.cpp`, `sampler.cpp`, `bpe_train.cpp`, `eval_corpus.cpp`
 Components: `ref_scalar.cpp`, `quant_act.cpp`, `iq_quantize.cpp`, `gemv_vnni.cpp`, `gemv_lut_pshufb.cpp`, `attn_avx2.cpp`, `swiglu_fused.cpp`, `dispatch.cpp`
 - JTAG: J-QUANT, J-GEMV, J-ATTN, J-ACT, J-NORM, J-ROPE.
 - Test all quants: Q4_0,Q4_1,Q5_0,Q5_1,Q8_0,Q2_K,Q3_K,Q4_K,Q5_K,Q6_K,Q8_K,IQ2_XXS,IQ2_XS,IQ2_S,IQ3_XXS,IQ3_S,IQ1_S,IQ1_M,IQ4_NL,IQ4_XS,TQ1_0,TQ2_0,IQ2_M,IQ3_M (when ref available), F16/F32/BF16 paths used.
-- Per quant tests:
-  - dequant correctness vs ref
-  - quantize roundtrip (where supported)
-  - gemv correctness scalar vs opt
-  - gemv throughput GB/s
-  - dot/gemm path (prefill)
-- Per component tests:
-  - rmsnorm scalar vs AVX2
-  - rope scalar vs AVX2
-  - attn decode scalar vs AVX2
-  - swiglu/act fused scalar vs AVX2
+- Per quant tests: dequant correctness, quantize roundtrip, gemv correctness scalar vs candidate, gemv throughput GB/s, prefill dot/gemm path.
+- Per component tests: rmsnorm, rope, attn decode, swiglu/act fused.
 - Pass: max_diff within tolerance, no regression.
 
-### 7. Vulkan (GPU) — per same component
-Components: `vk_loader.cpp`, `vk_uma_ctx.cpp`, `vk_spirv_gemm.h`, `vk_expert_affinity.cpp`
+### 7. Vulkan/GPU/accelerator — per same component
+Components: `vk_loader.cpp`, `vk_uma_ctx.cpp`, `vk_spirv_gemm.h`, `vk_expert_affinity.cpp` (and future backends)
 - JTAG: J-VK plus same J-QUANT/J-GEMV/J-ATTN as CPU.
 - Test: probe/init; buffer/upload; quantized GEMV/GEMM per quant; correctness vs CPU scalar; dispatch overhead.
-- Metrics: GPU us, GB/s, dispatch count, transfer bytes.
-- Pass: matches CPU reference; measured speedup or explained fallback.
+- Metrics: device us, GB/s, dispatch count, transfer bytes.
+- Pass: matches reference; measured speedup or explained fallback.
 
 ### 8. KV cache
 Components: `kv_cache.cpp`, `kv_fetch.cpp`, `turbo_roto_kv.cpp`, `dual_band.cpp`
@@ -182,17 +200,17 @@ Components: `http.cpp/http_win32.cpp`, `openai_server.cpp`, `chat_template.cpp`,
 ### 13. End-to-end matrix
 - All supported models: prefill/decode tok/s, memory, correctness smoke.
 - Unsupported archs: explicit report.
-- Reference compare: llama.cpp where available (and note Vulkan/RDNA2 caveat).
+- Reference compare: llama.cpp where available (and note backend-specific caveats).
 
 ## Command sketch
 
 ```text
-moksha-harness list
-moksha-harness run --stage B --component gemv --quant q4_k --impl avx2 --baseline scalar --case 256x4096
-moksha-harness run --stage C --component rmsnorm --impl avx2 --baseline scalar
-moksha-harness run --stage D --model E:\Tiny-Moe.Q4_K_M.gguf --impl cpu --baseline cpu
-moksha-harness report --last
+harness list
+harness run --stage B --component gemv --quant q4_k --impl scalar --case 256x4096
+harness compare --stage C --component rmsnorm --baseline scalar --candidate avx2
+harness pipeline --model tiny-moe --swap C.gemv=avx2 --baseline default
+harness report --last
 ```
 
 ## Rule
-No component is "done" without: CPU harness + Vulkan harness (same component) + correctness + before/after numbers.
+No component is "done" without: baseline harness + candidate harness + correctness + before/after numbers.
