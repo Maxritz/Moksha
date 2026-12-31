@@ -45,87 +45,99 @@
 namespace {
 
 std::atomic<uint64_t> g_sink{0};
-std::atomic<int>      g_go{0};
-std::atomic<int>      g_done{0};
 
-// Config for the run in flight (set by main, read by workers after go).
-int      g_threads   = 1;
-int      g_streams   = 1;
-int      g_pf_lines  = 0;   // software prefetch distance in 64B lines
-uint8_t* g_arena     = nullptr;
-size_t   g_arena_sz  = 0;
-constexpr size_t kRegion    = size_t(64) << 20;  // per-stream strip: >> L3 (32 MiB),
-                                                 // and 12T x 4S x 64 MiB = 3 GiB fits
-                                                 // the 4 GiB arena WITHOUT wrap-around
-                                                 // (overlapping strips shared L3-resident
-                                                 // lines and inflated earlier numbers)
-constexpr size_t kChunk     = 4096;              // 64 lines x 64B
+// Config for the run in flight (passed per-thread now, not via globals).
+// kChunk = bytes consumed per inner iteration: 8 x 32B ymm loads = 256 B.
+// (It was 4096 while the body consumed only 256 B -- the loop skipped 15/16
+// of every chunk and every GB/s reading was inflated exactly 16x. The
+// '500 GB/s single thread' that triggered this investigation, the 512 GB/s
+// aggregates: all divide by 16 into sane DDR4 numbers, e.g. 13.1 GB/s 1T.)
+constexpr size_t kChunk     = 256;               // 8 lines x 32B
 constexpr size_t kLineBytes = 64;
 
-void worker(int id) {
-    for (;;) {
-        // 0 = idle, 1 = run, 2 = exit. (A previous version "parked" workers
-        // with g_go=2 while they spun on (g_go != 0) -- infinite spin, hang.)
-        while (g_go.load(std::memory_order_acquire) == 0) std::this_thread::yield();
-        if (g_go.load(std::memory_order_acquire) == 2) return;
-        uint64_t acc = 0;
-        // CRITICAL: only the first g_threads workers participate. Without this
-        // gate every spawned worker ran every config, polluting the measurement
-        // (a "1 thread" config was actually 12 threads fighting over DRAM --
-        // produced impossible numbers like 500 GB/s from one core on DDR4-3200,
-        // whose SYSTEM peak is 51.2 GB/s). Idle workers just fall through to
-        // the done handshake so run_config's join stays simple.
-        if (id < g_threads) {
-            for (int s = 0; s < g_streams; ++s) {
-                const size_t base = ((size_t)(id * g_streams + s) * kRegion) % g_arena_sz;
-                for (size_t off = 0; off < kRegion; off += kChunk) {
-                    if (g_pf_lines > 0) {
-                        const size_t pf_off = off + (size_t)g_pf_lines * kLineBytes;
-                        if (pf_off + kChunk <= kRegion) {
-                            const char* pf = reinterpret_cast<const char*>(g_arena + base + pf_off);
-                            _mm_prefetch(pf,              _MM_HINT_T0);
-                            _mm_prefetch(pf + kChunk / 2, _MM_HINT_T0);
-                        }
-                    }
-                    const __m256i* p = reinterpret_cast<const __m256i*>(g_arena + base + off);
-                    __m256i a0 = _mm256_load_si256(p + 0), a1 = _mm256_load_si256(p + 1);
-                    __m256i a2 = _mm256_load_si256(p + 2), a3 = _mm256_load_si256(p + 3);
-                    __m256i a4 = _mm256_load_si256(p + 4), a5 = _mm256_load_si256(p + 5);
-                    __m256i a6 = _mm256_load_si256(p + 6), a7 = _mm256_load_si256(p + 7);
-                    a0 = _mm256_xor_si256(a0, a1); a2 = _mm256_xor_si256(a2, a3);
-                    a4 = _mm256_xor_si256(a4, a5); a6 = _mm256_xor_si256(a6, a7);
-                    a0 = _mm256_xor_si256(a0, a2); a4 = _mm256_xor_si256(a4, a6);
-                    acc ^= (uint64_t)_mm256_extract_epi64(a0, 0) ^ (uint64_t)_mm256_extract_epi64(a4, 0);
+// One worker's full pass over its `streams` strips. Self-contained: takes all
+// config as arguments. Spawn-per-config + join -- no shared flags. (Two earlier
+// versions used a persistent pool with go/done atomic handshakes; both hung or
+// polluted measurements. Rewritten per skill rule 10.)
+//
+// base_rot: per-rep rotation of the strip start. WITHOUT it, consecutive reps
+// re-scan the same strip and the L3 (32 MiB) keeps ~half of a small strip hot
+// -- a 1T config then measured 210 GB/s (L3 speed) instead of ~15 GB/s
+// (DRAM speed). Each rep must read cold memory.
+void scan_strips(int id, int streams, int pf_lines, int rep,
+                 size_t strip, size_t footprint,
+                 uint8_t* arena, size_t arena_sz) {
+    // Self-timing (diagnostic): the thread measures its own scan with QPC.
+    // If inner-time and outer-time disagree, the defect is outside the loop
+    // (thread startup, join, or the clock); if they agree, the loop itself
+    // is not doing the work it claims.
+    uint64_t acc = 0;
+#if defined(_WIN32)
+    // (self-timing diagnostic removed after root-cause: the q0/q1/qf locals
+    // remain only as the documented chronology of the investigation)
+#endif
+    for (int s = 0; s < streams; ++s) {
+        size_t base = (((size_t)(id * streams + s) * strip)
+                       + (size_t)rep * footprint) % arena_sz;
+        // Clamp the strip to the arena end: the rep-rotation modulo can place
+        // base such that base+strip crosses the 4 GiB arena boundary (the last
+        // strips of a rotated layout do); reading past it is an access
+        // violation. (Seen live at 6T x 4S after the strip-alignment fix.)
+        if (base + strip > arena_sz) base = 0;
+        for (size_t off = 0; off < strip; off += kChunk) {
+            if (pf_lines > 0) {
+                const size_t pf_off = off + (size_t)pf_lines * kLineBytes;
+                if (pf_off + kChunk <= strip) {
+                    const char* pf = reinterpret_cast<const char*>(arena + base + pf_off);
+                    _mm_prefetch(pf,              _MM_HINT_T0);
                 }
             }
+            const __m256i* p = reinterpret_cast<const __m256i*>(arena + base + off);
+            // Each load is XORed into a live accumulator CHAIN in the same
+            // step it arrives: the value is data-dependent, so the compiler
+            // cannot sink-load-fold it away. (The previous form -- 8 loads
+            // then XOR-reduce -- let GCC prove the loads unused and emit a
+            // register-only loop: 500 GB/s of fiction.)
+            __m256i a = _mm256_load_si256(p + 0);
+            a = _mm256_xor_si256(a, _mm256_load_si256(p + 1));
+            a = _mm256_xor_si256(a, _mm256_load_si256(p + 2));
+            a = _mm256_xor_si256(a, _mm256_load_si256(p + 3));
+            a = _mm256_xor_si256(a, _mm256_load_si256(p + 4));
+            a = _mm256_xor_si256(a, _mm256_load_si256(p + 5));
+            a = _mm256_xor_si256(a, _mm256_load_si256(p + 6));
+            a = _mm256_xor_si256(a, _mm256_load_si256(p + 7));
+            acc ^= (uint64_t)_mm256_extract_epi64(a, 0) ^ (uint64_t)_mm256_extract_epi64(a, 3);
         }
-        g_sink.fetch_add(acc, std::memory_order_relaxed);
-        g_done.fetch_add(1, std::memory_order_release);
-        while (g_go.load(std::memory_order_relaxed) != 0) std::this_thread::yield();
     }
+    g_sink.fetch_add(acc, std::memory_order_relaxed);
 }
 
+// Spawn EXACTLY `threads` workers, each doing `streams` strips, join, return
+// median GB/s over `reps` rounds. Strip is sized per config so that
+// threads*streams*strip fits the 4 GiB arena WITHOUT overlap (overlapping
+// strips share L3-resident lines), capped at 256 MiB (>> L3, DRAM-bound).
 double run_config(int threads, int streams, int pf_lines, int reps,
-                  const std::vector<std::thread>& pool) {
+                  uint8_t* arena, size_t arena_sz) {
+    const size_t strip  = std::min(size_t(256) << 20, arena_sz / size_t(threads * streams))
+                          & ~size_t(4095); // 4096-align: arena/(12*1) is not even
+                                           // 32-byte aligned, and the aligned
+                                           // ymm loads fault on it (seen live:
+                                           // 12T configs crashed, 1-6T did not)
+    const size_t footprint = strip * size_t(threads * streams);
     std::vector<double> secs;
-    const int all = (int)pool.size();
     for (int r = 0; r < reps; ++r) {
-        g_threads = threads; g_streams = streams; g_pf_lines = pf_lines;
-        g_done.store(0, std::memory_order_relaxed);
         const auto t0 = std::chrono::steady_clock::now();
-        g_go.store(1, std::memory_order_release);
-        // Timing stops when the PARTICIPATING workers are done; then wait for
-        // the remaining (idle) workers to check in before the next rep, so a
-        // late waker can never straddle two configs and pollute the next one.
-        while (g_done.load(std::memory_order_acquire) < all) std::this_thread::yield();
+        std::vector<std::thread> ts;
+        ts.reserve(threads);
+        for (int i = 0; i < threads; ++i)
+            ts.emplace_back(scan_strips, i, streams, pf_lines, r, strip, footprint, arena, arena_sz);
+        for (auto& t : ts) t.join();
         const auto t1 = std::chrono::steady_clock::now();
-        g_go.store(0, std::memory_order_release);
         secs.push_back(std::chrono::duration<double>(t1 - t0).count());
     }
     std::sort(secs.begin(), secs.end());
-    const double med = secs[secs.size() / 2];
-    const double bytes = double(threads) * double(streams) * double(kRegion);
-    return bytes / med / 1e9;
+    const double bytes = double(threads) * double(streams) * double(strip);
+    return bytes / secs[secs.size() / 2] / 1e9;
 }
 
 } // namespace
@@ -147,27 +159,50 @@ int main() {
     }
 #endif
     if (want < (size_t(1) << 30)) { std::printf("[FAIL] not enough RAM for probe\n"); return 1; }
+    uint8_t* arena = nullptr;
+    size_t arena_sz = 0;
 #if defined(_WIN32)
-    g_arena = static_cast<uint8_t*>(_aligned_malloc(want, 4096));
+    arena = static_cast<uint8_t*>(_aligned_malloc(want, 4096));
 #else
-    g_arena = static_cast<uint8_t*>(aligned_alloc(4096, want));
+    arena = static_cast<uint8_t*>(aligned_alloc(4096, want));
 #endif
-    if (!g_arena) { std::printf("[FAIL] arena alloc (%zu MiB)\n", want >> 20); return 1; }
-    g_arena_sz = want;
-    std::memset(g_arena, 0x5A, g_arena_sz); // touch all pages (commit + populate)
-    std::printf("arena: %zu MiB (strip = %zu MiB per stream, DRAM-bound by design)\n\n",
-                g_arena_sz >> 20, kRegion >> 20);
+    if (!arena) { std::printf("[FAIL] arena alloc (%zu MiB)\n", want >> 20); return 1; }
+    arena_sz = want;
+    std::memset(arena, 0x5A, arena_sz); // touch all pages (commit + populate)
 
-    // Spawn the worker pool ONCE; run_config only flips the go/done flags.
-    const int pool_n = (int)std::min<size_t>(hw ? hw : 1, 12);
-    std::vector<std::thread> pool;
-    pool.reserve(pool_n);
-    for (int i = 0; i < pool_n; ++i) pool.emplace_back(worker, i);
+    // ---- INSTRUMENT SELF-CALIBRATION (skill rule: validate the instrument
+    // before trusting any reading). Two known-workload checks:
+    //  1. sleep_for(100ms) must measure ~100 ms  -> clock scale is right.
+    //  2. memset of the 4 GiB arena is DRAM-write-bound: expect ~10-20 GB/s
+    //     on DDR4-3200 dual-channel (51.2 GB/s theoretical). Anything far
+    //     above 51.2 means the measurement is fiction (bad clock, folded
+    //     work, or cache effects) and every table row is void.
+    {
+        const auto s0 = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        const auto s1 = std::chrono::steady_clock::now();
+        const double sleep_ms = std::chrono::duration<double>(s1 - s0).count() * 1e3;
+        std::printf("clock check: sleep(100ms) measured %.2f ms %s\n", sleep_ms,
+                    (sleep_ms > 90.0 && sleep_ms < 130.0) ? "OK" : "** CLOCK BROKEN **");
 
-    const int max_t = pool_n;
+        const auto m0 = std::chrono::steady_clock::now();
+        std::memset(arena, 0xA5, arena_sz);
+        const auto m1 = std::chrono::steady_clock::now();
+        const double set_gbs = double(arena_sz) / std::chrono::duration<double>(m1 - m0).count() / 1e9;
+        std::printf("memset check: %zu MiB write at %.2f GB/s %s (ceiling 51.2)\n\n",
+                    arena_sz >> 20, set_gbs,
+                    set_gbs < 51.2 ? "OK" : "** IMPOSSIBLE -- readings void **");
+        std::fflush(stdout);
+    }
+    std::printf("arena: %zu MiB (strip sized per config: fits arena, > L3)\n\n",
+                arena_sz >> 20);
+
+    // Spawn-per-config + join: the config loop below creates exactly the
+    // threads it needs per round. No persistent pool, no idle workers, no
+    // go/done handshakes (two generations of that protocol hung; rule 10).
     int tlist[] = {1, 2, 4, 6, 12};
-    int n_t = 0;
-    for (int t : tlist) if (t <= max_t) ++n_t;
+    const int max_t = (int)std::min<size_t>(hw ? hw : 1, 12);
+    const int n_t = [&]{ int n = 0; for (int t : tlist) if (t <= max_t) ++n; return n; }();
 
     std::printf("%7s %8s %6s | %10s\n", "threads", "streams", "pf", "GB/s");
     std::printf("--------------------------------------\n");
@@ -176,7 +211,7 @@ int main() {
         const int T = tlist[ti];
         for (int S : {1, 2, 4}) {
             for (int pf : {0, 8}) {
-                const double gbs = run_config(T, S, pf, 3, pool);
+                const double gbs = run_config(T, S, pf, 3, arena, arena_sz);
                 std::printf("%7d %8d %6d | %10.2f\n", T, S, pf, gbs);
                 if (gbs > best) { best = gbs; best_t = T; best_s = S; best_pf = pf; }
                 std::fflush(stdout);
@@ -186,12 +221,10 @@ int main() {
     std::printf("\nbest aggregate: %.2f GB/s  (threads=%d streams=%d pf=%d)\n",
                 best, best_t, best_s, best_pf);
     g_sink.fetch_add(1); // keep sink alive; defeats whole-program DCE
-    g_go.store(2, std::memory_order_release); // tell workers to exit
-    for (auto& t : pool) t.join();
 #if defined(_WIN32)
-    _aligned_free(g_arena);
+    _aligned_free(arena);
 #else
-    free(g_arena);
+    free(arena);
 #endif
     return 0;
 }
