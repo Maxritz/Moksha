@@ -263,7 +263,7 @@ int main(int argc, char** argv) {
     double ceiling_gbs = 0.0;
     { const size_t bpt=256ull*1024ull*1024ull; std::vector<uint8_t> buf(bpt,1); std::atomic<uint64_t> sink{0}; auto w=[&](){uint64_t s=0; for(size_t i=0;i<bpt;i+=64)s+=buf[i]; sink.fetch_add(s,std::memory_order_relaxed);}; w(); uint64_t t0=moksha::pal::monotonic_ns(); for(int r=0;r<4;r++) w(); uint64_t t1=moksha::pal::monotonic_ns(); ceiling_gbs=(double)bpt*4/((double)(t1-t0)*1e-9)/1e9; (void)sink.load(); }
     std::printf("rows=%u k=%u iters=%u ceiling(1T read)=%.2f GB/s\n", n_rows, k, iters, ceiling_gbs);
-    std::printf("\n%-8s %12s %12s %10s %8s %12s\n", "type", "scalar GB/s", "opt GB/s", "speedup", "eff%", "max_abs_diff");
+    std::printf("\n%-8s %12s %12s %10s %8s %-8s %12s\n", "type", "scalar GB/s", "opt GB/s", "speedup", "eff%", "bound", "max_abs_diff");
     std::printf("------------------------------------------------------------------------------------------\n");
 
     for (const auto& tc : kCases) {
@@ -272,7 +272,8 @@ int main(int argc, char** argv) {
             std::printf("%-8s %12s\n", tc.name, "(unsupported)");
             continue;
         }
-        std::printf("%-8s %12.2f %12.2f %9.2fx %7.1f%% %12.6g\n", r.name, r.scalar_gbs, r.opt_gbs, r.speedup, (r.opt_gbs/ceiling_gbs)*100.0, r.max_abs_diff);
+        double eff=(r.opt_gbs/ceiling_gbs)*100.0; const char* bound = eff>=75.0?"memory":(eff>=25.0?"mixed":"compute");
+        std::printf("%-8s %12.2f %12.2f %9.2fx %7.1f%% %-8s %12.6g\n", r.name, r.scalar_gbs, r.opt_gbs, r.speedup, eff, bound, r.max_abs_diff);
     }
     return 0;
 }
