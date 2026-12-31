@@ -702,3 +702,35 @@ gateA, selfcheck ALL PASS.
 Backlog status: qwen-tq2 tokenizer item CLOSED (refusal correct, files
 corrupt upstream - the fix is a better converter, not an engine
 change). Llama-1B speculation rejections (5/122) still open.
+
+### 14.17 speculation accounting fixed + resident meter (2027-01-01)
+
+The "5 accepted/122 verify" backlog metric was an accounting
+artifact (9f91072): spec_verify_steps incremented before the
+n_draft==0 early-return, counting plain decode steps that never
+drafted. Implemented R28's spec_drafted_tokens + a no-draft-step
+counter; CLI + telemetry now print the honest accept rate.
+
+Measured (Llama-3.2-1B Q8_0, resident, only drafter = n-gram suffix;
+no MTP head, RAM-spine requires streaming):
+- 1724-tok prompt: 72.8% accept, decode 31.7 tok/s vs 20.5 --no-spec
+  (1.55x) - speculation is working as designed here
+- short prompt "fox": 15.0% accept, 25.9 vs 25.6 (marginal; 76/195
+  steps draft nothing - no n-gram match)
+- "hello" (2-tok prompt): 46.2% accept, 27.9 vs 28.7 (small loss)
+
+Root cause of the marginal cases: the acceptance meter only ran when
+streaming. Extended it to resident models with the MEASURED
+break-even: B=2 verify ~1.10x B=1 (weights hot in cache), so
+breakeven accept-per-draft ~0.10 (26 in 8.8 fixed point) vs the
+streaming 1.0 (256). Warmup probe + EWMA identical; on the long
+prompt the meter never trips (72.8% >> 10%) and output is
+hash-identical.
+
+Remaining spec headroom (measured): the 76 no-draft steps on short
+prompts are the n-gram drafter finding no match - a fallback drafter
+(top-token copy) would draft into a ~0-5% accept wall and LOSE;
+measured B=2 cost says do not add it. The lever on short prompts is
+prompt context, not the drafter.
+
+44/44 ctest, gateA, selfcheck ALL PASS.
