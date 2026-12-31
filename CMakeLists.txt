@@ -243,6 +243,23 @@ if(NOT WIN32)
     target_link_libraries(moksha-vk-probe PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
+# Verify + bench the SPIR-V F32 GEMM on ANY compute device (dGPU included):
+# plain device memory + staging copies instead of the UMA host-pointer import.
+# Built like moksha-vk-probe: no Vulkan SDK, no libmoksha... except the CPU
+# anchor, which is the gateA-verified KernelTable -- so it links moksha_lib.
+add_executable(moksha-vk-gemm-check tools/moksha_vk_gemm_check.cpp)
+target_link_libraries(moksha-vk-gemm-check PRIVATE moksha_lib)
+if(NOT WIN32)
+    target_link_libraries(moksha-vk-gemm-check PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
+# HW-capability probe: achievable read bandwidth vs (threads, streams, prefetch).
+# No SDK, no libmoksha; std::thread + chrono only.
+add_executable(moksha-mem-probe tools/moksha_mem_probe.cpp)
+if(NOT WIN32)
+    target_link_libraries(moksha-mem-probe PRIVATE ${CMAKE_DL_LIBS} pthread)
+endif()
+
 foreach(t
     test_gate0_tokenizer
     test_gateA_kernels
