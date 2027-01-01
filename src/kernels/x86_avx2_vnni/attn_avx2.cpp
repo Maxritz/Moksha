@@ -123,14 +123,37 @@ MOKSHA_TARGET_AVX2 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, ui
         }
     }
 
-    alignas(32) float cos_tbl[512];
-    alignas(32) float sin_tbl[512];
-    const float eff_pos = static_cast<float>(pos) * freq_scale;
-    for (uint32_t i = 0; i < half; ++i) {
-        const float angle = eff_pos * tl_cache.inv_freq[i];
-        cos_tbl[i] = std::cos(angle);
-        sin_tbl[i] = std::sin(angle);
+    // Per-thread cos/sin cache (64 entries, direct-mapped by pos & 63).
+    // MinGW's std::cos/std::sin cost ~27 ns per pair; a prefill chunk of 64
+    // tokens reuses the same positions across all layers (and decode reuses one
+    // position across all layers), so caching the tables removes ~97% of the
+    // trig calls. Values are computed with exactly the same expressions, so the
+    // results are bit-identical.
+    struct RopeTrigEntry {
+        uint32_t pos        = 0xFFFFFFFFu;
+        uint32_t rdim       = 0;
+        float    freq_base  = 0.0f;
+        float    freq_scale = 0.0f;
+        alignas(32) float cos_tbl[512];
+        alignas(32) float sin_tbl[512];
+    };
+    thread_local RopeTrigEntry tl_trig[64];
+    RopeTrigEntry& te = tl_trig[pos & 63u];
+    if (te.pos != pos || te.rdim != rdim || te.freq_base != freq_base ||
+        te.freq_scale != freq_scale) {
+        te.pos        = pos;
+        te.rdim       = rdim;
+        te.freq_base  = freq_base;
+        te.freq_scale = freq_scale;
+        const float eff_pos = static_cast<float>(pos) * freq_scale;
+        for (uint32_t i = 0; i < half; ++i) {
+            const float angle = eff_pos * tl_cache.inv_freq[i];
+            te.cos_tbl[i] = std::cos(angle);
+            te.sin_tbl[i] = std::sin(angle);
+        }
     }
+    const float* cos_tbl = te.cos_tbl;
+    const float* sin_tbl = te.sin_tbl;
 
     if (neox_style) {
         for (uint32_t h = 0; h < n_heads; ++h) {

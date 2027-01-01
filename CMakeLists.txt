@@ -323,6 +323,7 @@ foreach(t
     test_gate_bitnet
     test_fast_exp
     test_kv_encode_parity
+    test_rope_cache
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

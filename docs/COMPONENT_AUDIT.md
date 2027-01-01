@@ -1404,3 +1404,37 @@ Negative experiments recorded (not kept):
 - Inlining the tile function into the big tile4 lambda (no noinline):
   36.1 ms vs 31.9 ms (spills); the explicit 4-key block version above avoids
   the inner loop and wins.
+
+### 14.34 RoPE cos/sin table cache + qkv_prep timer (2027-01-01)
+
+Added SHERLOCK-PF `qkv_prep` sub-timer for the serial per-token Q/K bias +
+norm + RoPE loop in run_prefill_chunk_batched. Measured at 1724 tokens:
+qkv_prep = 242.1 ms (4.0% of 6052 ms prefill). A microbenchmark of
+rope_inplace_scaled (1724 tokens x 28 layers, q + k) took 177 ms, almost all in
+recomputing cos/sin tables for every call.
+
+Fix (src/kernels/x86_avx2_vnni/attn_avx2.cpp, avx2_rope_inplace_scaled):
+- thread_local 64-entry direct-mapped cos/sin cache keyed by
+  (pos, rdim, freq_base, freq_scale), indexed by pos & 63. Values are computed
+  with exactly the same expressions (`angle = (pos * freq_scale) * inv_freq[i]`,
+  `std::cos(angle)`, `std::sin(angle)`), so the cached tables are bit-identical.
+  A chunk of 64 tokens reuses the same positions across all 28 layers, and decode
+  reuses one position across all layers.
+
+Measured:
+- rope microbench (chunked 64-token pattern): 177 ms -> 14-16 ms.
+- engine qkv_prep at 1724 tokens: 242.1 ms -> 50.5 ms.
+- Interleaved A/B vs pre-cache binary (5 pairs each, HASH-IDENTICAL):
+  512-token prompt prefill paired median -2.42% (per-pair 1.8, 3.5, 2.4, 2.9, 2.2)
+  1724-token prompt prefill paired median -2.53% (1.9, 3.0, 2.5, 2.6, 0.7)
+- All six tracked models byte-identical vs pre-cache binary (Llama-3.2-1B Q8_0,
+  MiniCPM5-2B Q4_K_M, Tiny-Moe Q4_K_M, Ternary-Bonsai-2-2B PTQ1_0, BitNet-2B
+  TQ2_0, Qwen3.5-9B Q4_K_M).
+- s1-mini 24-token prompt512 hash unchanged: D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26
+- New test tests/test_rope_cache.cpp (Gate RR): cached kernel vs uncached
+  reference over 64-token chunk pattern x 3 chunks x 8 layers for 5 configs
+  (full/partial rope, neox/non-neox, varying freq_base/freq_scale): 0
+  mismatches.
+- ctest 50/50, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
+  Gate BF 4/4, KV encode parity PASS, Gate RR PASS, test_pf_math PASS,
+  pf_compare verify PASS.

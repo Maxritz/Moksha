@@ -39,6 +39,7 @@ struct EnginePhaseTimer {
     uint64_t pf_attn_ns  = 0;   // per-token rope+KV store+attention_decode loop
     uint64_t pf_attn_kv_ns = 0; //   sub: store_kv loop over the chunk
     uint64_t pf_attn_sd_ns = 0; //   sub: attention_decode_batch dispatch
+    uint64_t pf_attn_prep_ns = 0; // serial per-token q/k bias+norm+rope loop
     uint64_t pf_wo_ns    = 0;   // batched WO GEMM
     uint64_t pf_ffn_ns   = 0;   // batched dense FFN GEMMs (gate_up + down)
     uint64_t pf_ffn_gu_ns = 0;  //   sub: gate/up GEMM portion
@@ -3369,6 +3370,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                               pf_ffn_in_, d_m, pf_q8k_, pf_q80_, B);
             PHASE_END(pf_qkv_ns);
 
+            PHASE_BEGIN(pf_attn_prep_ns);
             for (uint32_t b = 0; b < B; ++b) {
                 float* qb_raw = pf_q_ + static_cast<size_t>(b) * q_stride;
                 float* kb     = pf_k_ + static_cast<size_t>(b) * k_dim;
@@ -3439,6 +3441,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                     trace::tensor("v_pre_kv", l, vb, hp_.n_kv_heads * vd, base_pos + b);
                 }
             }
+            PHASE_END(pf_attn_prep_ns);
 
             PHASE_BEGIN(pf_attn_ns);
             { PHASE_BEGIN(pf_attn_kv_ns);
@@ -3863,12 +3866,13 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
         const uint64_t fgu = g_ephase.pf_ffn_gu_ns, fdn = g_ephase.pf_ffn_dn_ns,
                        fmq = g_ephase.pf_ffn_midq_ns;
         const uint64_t akv = g_ephase.pf_attn_kv_ns, asd = g_ephase.pf_attn_sd_ns;
+        const uint64_t aprp = g_ephase.pf_attn_prep_ns;
         const uint64_t plm = g_ephase.pf_logits_ns;
-        const double tot_ms = (qkv + attn + wo + ffn + moe + prep + plm + g_ephase.pf_recurrent_ns + g_ephase.pf_routes_ns) * 1e-6;
+        const double tot_ms = (qkv + attn + wo + ffn + moe + prep + plm + aprp + g_ephase.pf_recurrent_ns + g_ephase.pf_routes_ns) * 1e-6;
         const double wall_ms = (pal::monotonic_ns() - pf_ns_begin) * 1e-6;
         std::fprintf(stderr, "\n[SHERLOCK-PF] prefill rows=%u chunks=%u wall=%.1fms phases-sum=%.1fms\n"
                              "  qkv_gemm  : %8.1fms (%5.1f%%)\n"
-                             "  attn/loop : %8.1fms (%5.1f%%)  { kv_store %7.1f | attn_batch %7.1f }\n"
+                             "  attn/loop : %8.1fms (%5.1f%%)  { kv_store %7.1f | attn_batch %7.1f | qkv_prep %7.1f }\n"
                              "  wo_gemm   : %8.1fms (%5.1f%%)\n"
                              "  ffn_gemm  : %8.1fms (%5.1f%%)  { gate_up %8.1f | mid_q %8.1f | down %8.1f }\n"
                              "  moe_block : %8.1fms (%5.1f%%)\n"
@@ -3877,7 +3881,7 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                      g_ephase.pf_rows, g_ephase.pf_chunks, wall_ms, tot_ms,
                      qkv * 1e-6,  qkv  * 100.0 / (wall_ms * 1e6 + 1e-9),
                      attn * 1e-6, attn * 100.0 / (wall_ms * 1e6 + 1e-9),
-                     akv * 1e-6, asd * 1e-6,
+                     akv * 1e-6, asd * 1e-6, aprp * 1e-6,
                      wo * 1e-6,   wo   * 100.0 / (wall_ms * 1e6 + 1e-9),
                      ffn * 1e-6,  ffn  * 100.0 / (wall_ms * 1e6 + 1e-9),
                      fgu * 1e-6,  fmq * 1e-6, fdn * 1e-6,
