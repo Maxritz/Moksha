@@ -701,6 +701,14 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
     } else {
         lb.is_moe = false;
         if (stream_dense_ffn) {
+            if (hp.ffn_up_fused_gate_up) {
+                if (err_buf && err_cap) {
+                    std::snprintf(err_buf, err_cap,
+                                  "Streamed dense FFN is not supported for fused [gate|up] ffn_up "
+                                  "(layer %u); use the RESIDENT regime", l);
+                }
+                return false;
+            }
             if (hp.act_kind != ActKind::RELU2) {
                 std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
                 if (!bind_streamed_tensor_meta(gguf, hp, name, &lb.w_gate)) {
