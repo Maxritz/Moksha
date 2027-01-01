@@ -1358,3 +1358,49 @@ Measured (s1-mini IQ3_M, 12T, seed 42):
 - s1-mini hash unchanged: D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26
 - ctest 49/49, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
   Gate BF 4/4, KV encode parity PASS, test_pf_math PASS, pf_compare verify PASS.
+
+### 14.33 Key-tiled V accumulation in the 8-row packed attention loop (2027-01-01)
+
+Microbench of the 8-row packed attention key (d=128): dot8_packed 31.6 ns,
+update8 24.2 ns, madd8_roto 66.5 ns per key. `madd8_roto` dominated because it
+loads and stores the 8 row accumulators for every key/group. Tiling the V
+accumulation over 4 consecutive keys (8 row accumulators stay in YMM registers
+across the tile) was 45.4 ns/key standalone vs 62.6 ns/key (1.38x faster),
+bit-exact vs four `madd8_roto` calls.
+
+Integration (src/kv/prefill_rows4.h `madd8_tile_roto<T>`, src/kv/kv_cache.cpp
+packed 8-row prefix):
+- Process keys in groups of 4. If none of the 4 scores raises any row's running
+  max, all 4 `update8` calls run (no rescale) and then one
+  `madd8_tile_roto<4>` accumulates the 4 V blocks with register-resident
+  accumulators (`w[4][8]` weights hoisted per block).
+- If any of the 4 raises a row max, fall back to the original one-key-at-a-time
+  `update8` + `madd8_roto` path so the alpha rescale happens in the right order.
+- Per-float FMA order is ascending t in both paths -> bit-identical.
+
+Measured (Windows, 5600X, 12T):
+- test_prefill_tile mode=1 d=128 (8-row packed): 31.6-32.4 ms -> 30.2-30.7 ms
+  (-4.4% mean), `PASS bitwise batch vs single row`.
+- Interleaved A/B vs the pre-tiling 8-row binary (5 pairs each, HASH-IDENTICAL):
+  - 1724-token prompt: prefill 5931.69 -> 5727.64 ms, paired median -3.97%
+    (per-pair 4.6, 4.2, 1.1, 2.5, 4.0); decode noise-level (+0.31%).
+  - 512-token prompt: prefill paired median -0.70% (8 pairs; per-pair 0.3, 9.3,
+    0.2, -0.2, -0.1, 1.7, 0.7, 2.2), mostly noise since attention is a smaller
+    share; decode noise-level.
+- 5-rep medians: 512 tok 1442.86 ms = 354.9 tok/s; 1724 tok 5974.57 ms =
+  288.6 tok/s (machine noise: paired A/B is the promoted evidence).
+- Real-model batched-vs-single prefill parity (169/170 tokens): s1-mini,
+  Ternary-Bonsai-2-2B, BitNet-2B all cos=1.0000000 max_err=0.000e+00.
+- Outputs byte-identical vs pre-tiling binary on Llama-3.2-1B-Q8_0,
+  MiniCPM5-2B-Q4_K_M, Tiny-Moe-Q4_K_M, Ternary-Bonsai-2-2B-PTQ1_0,
+  BitNet-b1.58-2B-TQ2_0, Qwen3.5-9B-Q4_K_M.
+- s1-mini prompt512 24-token hash unchanged: D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26
+- ctest 49/49, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
+  Gate BF 4/4, KV encode parity PASS, test_pf_math PASS, pf_compare verify PASS.
+
+Negative experiments recorded (not kept):
+- 16-row tile: 13.48 ns/attend vs 12.65 for 8 rows (Row[16] = 37 KB > L1) —
+  no gain.
+- Inlining the tile function into the big tile4 lambda (no noinline):
+  36.1 ms vs 31.9 ms (spills); the explicit 4-key block version above avoids
+  the inner loop and wins.

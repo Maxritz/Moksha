@@ -983,11 +983,44 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                 auto prefix = [&]<bool Roto, bool Packed=false>() noexcept {
                     if constexpr (Packed) {
                         if (rpt == 8u) {
-                            for (unsigned t=Roto ? kExactSinkSlots : 0; t<end; ++t) {
-                                float scores[8]{}, p[8];
-                                prefill::dot8_packed(rows,scales,kv.key_slot_ptr(c.layer,t,kh),d,scores);
-                                prefill::update8(rows,scores,scale,d,p);
-                                prefill::madd8_roto(rows,kv.val_slot_ptr(c.layer,t,kh),d,p);
+                            // Tiled V-accumulation: process 4 consecutive keys at a
+                            // time. When none of the 4 keys raises any row's running
+                            // max, all 4 softmax updates happen without a rescale,
+                            // then madd8_tile_roto<4> keeps the 8 row accumulators in
+                            // YMM registers across the 4 keys. If any key raises a
+                            // max, fall back to one-key-at-a-time so update8's alpha
+                            // rescale precedes that key's V add. Per-element FMA order
+                            // is still ascending t, so output is bit-identical.
+                            unsigned t = kExactSinkSlots;
+                            for (; t + 4 <= end; t += 4) {
+                                float sc[4][8];
+                                for (unsigned i = 0; i < 4; ++i)
+                                    prefill::dot8_packed(rows, scales, kv.key_slot_ptr(c.layer, t + i, kh), d, sc[i]);
+                                bool any_raised = false;
+                                for (unsigned r = 0; r < 8 && !any_raised; ++r)
+                                    for (unsigned i = 0; i < 4; ++i)
+                                        if (sc[i][r] * scale > rows[r].max_score) { any_raised = true; break; }
+                                if (!any_raised) {
+                                    float p[4][8];
+                                    for (unsigned i = 0; i < 4; ++i)
+                                        prefill::update8(rows, sc[i], scale, d, p[i]);
+                                    const BlockRoto4* vptrs[4];
+                                    for (unsigned i = 0; i < 4; ++i)
+                                        vptrs[i] = reinterpret_cast<const BlockRoto4*>(kv.val_slot_ptr(c.layer, t + i, kh));
+                                    prefill::madd8_tile_roto<4>(rows, vptrs, p, d);
+                                } else {
+                                    for (unsigned i = 0; i < 4; ++i) {
+                                        float pp[8];
+                                        prefill::update8(rows, sc[i], scale, d, pp);
+                                        prefill::madd8_roto(rows, kv.val_slot_ptr(c.layer, t + i, kh), d, pp);
+                                    }
+                                }
+                            }
+                            for (; t < end; ++t) {
+                                float sc[8], pp[8];
+                                prefill::dot8_packed(rows, scales, kv.key_slot_ptr(c.layer, t, kh), d, sc);
+                                prefill::update8(rows, sc, scale, d, pp);
+                                prefill::madd8_roto(rows, kv.val_slot_ptr(c.layer, t, kh), d, pp);
                             }
                             return;
                         }

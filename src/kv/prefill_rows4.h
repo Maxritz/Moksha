@@ -257,5 +257,33 @@ PF_TARGET inline void madd8_roto(Row* rows, const void* value, unsigned d,
         }
     }
 }
+/** Key-tiled variant of madd8_roto: 8 row accumulators stay in YMM registers across T keys for each 8-float group (same per-element FMA order, ascending key index). Bit-identical to T calls of madd8_roto. */
+template <unsigned T>
+PF_TARGET inline void madd8_tile_roto(Row* rows, const BlockRoto4* const* vs,
+                                        const float (*p)[8], unsigned d) noexcept {
+    for (unsigned b=0; b<d/32; ++b) {
+        float w[T][8];
+        for (unsigned i=0; i<T; ++i) {
+            const float scale=fp16_to_fp32(vs[i][b].sigma_fp16);
+            for (unsigned r=0; r<8; ++r) w[i][r]=p[i][r]*scale;
+        }
+        for (unsigned j=0; j<32; j+=8) {
+            __m256 a[8];
+            for (unsigned r=0; r<8; ++r) a[r]=_mm256_loadu_ps(rows[r].rot+b*32+j);
+            for (unsigned i=0; i<T; ++i) {
+                const auto* v=vs[i];
+                const auto x=_mm_loadl_epi64(reinterpret_cast<const __m128i*>(v[b].nibbles+(j%16)));
+                const auto idx=_mm256_cvtepu8_epi32(_mm_and_si128(
+                    j>=16 ? _mm_srli_epi16(x,4) : x,_mm_set1_epi8(15)));
+                const auto lo=_mm256_permutevar8x32_ps(_mm256_loadu_ps(kLloydMax4_F32),idx);
+                const auto hi=_mm256_permutevar8x32_ps(_mm256_loadu_ps(kLloydMax4_F32+8),idx);
+                const auto f=_mm256_blendv_ps(lo,hi,_mm256_castsi256_ps(_mm256_slli_epi32(idx,28)));
+                for (unsigned r=0; r<8; ++r)
+                    a[r]=_mm256_fmadd_ps(_mm256_set1_ps(w[i][r]),f,a[r]);
+            }
+            for (unsigned r=0; r<8; ++r) _mm256_storeu_ps(rows[r].rot+b*32+j,a[r]);
+        }
+    }
+}
 #undef PF_TARGET
 } // namespace moksha::prefill
