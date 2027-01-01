@@ -734,3 +734,40 @@ measured B=2 cost says do not add it. The lever on short prompts is
 prompt context, not the drafter.
 
 44/44 ctest, gateA, selfcheck ALL PASS.
+
+### 14.18 component-perf harness + sampler top-k 23x (2027-01-01)
+
+Per AGENTS.md ("every component is an absolute piece with a
+harness/test measuring time, bytes, throughput"), added
+tests/test_component_perf.cpp (ctest: test_component_perf) covering
+loader / tokenizer / KV / sampler. First-run baseline numbers
+(5600X, 12T build, synthetic 4L/256d dense GGUF, 1.92 MB):
+
+- loader  : median moksha_open 1.24 ms | 1550 MB/s parse+map
+- tokenizer: encode 52.7 MB/s (52442 ktok/s), detok 177.2 MB/s
+- kv FP16 : store 197 ns/tok | attn 54 ns/attend | 9.5 GB/s
+- kv ROTO4: store 1067 ns/tok (5.4x FP16 - FWHT encode) | attn 53 ns
+- kv TURBO3: store 1023 ns/tok | attn 63 ns | foot 0.69 MB (3.1x less)
+- sampler : full stack 13.6 us/sample @259 vocab
+
+FINDING: sampler at Qwen-class vocab (151936, top_k=40) cost 4030
+us/sample - the k<=128 partial_sort_desc path is an O(k*n) selection
+sort, ~6M compare-branches, plus a 1.2 MB candidate fill, per
+sampled token. Any temperature>0 request (OpenAI server, --temp)
+paid 4 ms of CPU per token; greedy was unaffected (early-out).
+
+FIX (8c22911): topk_heap_select - bounded min-heap, root = weakest
+of current top-k, ~n scan compares instead of k*n; root-first
+extraction leaves arr[0..k) val-desc/id-asc, byte-identical
+ordering (cand_worse encodes the canonical lowest-id tie break).
+Measured: 4030 -> 173 us/sample (23.3x); small-vocab 13.6 -> 3.1.
+
+Evidence: --temp 0.8 --top-k 40 generation HASH-IDENTICAL vs frozen
+binary; greedy HASH-IDENTICAL. Gate 0 sampler exactness, Gate B
+determinism, 45/45 ctest, gateA, selfcheck ALL PASS.
+
+KV note for next person: ROTO4/TURBO3 store is 5.4x slower than
+FP16 store (1023-1067 ns/tok vs 197) - the FWHT encode dominates;
+attn read side is parity (53-63 ns). If KV store ever shows up in
+a prefill profile, the lever is vectorizing the FWHT encode, not
+the store loop.
