@@ -10,9 +10,11 @@
 //
 // Sections:
 //   1. tokenizer : encode MB/s + detokenize MB/s (synthetic BPE vocab)
-//   2. sampler   : full-stack sample_logits Mtok/s (top-k/top-p/min-p/XTC)
+//   2. sampler   : full-stack sample_logits ns/sample (top-k/top-p/min-p/XTC)
 //   3. kv cache  : store_kv GB/s + attention_decode GB/s per KV mode
 //   4. loader    : moksha_open wall time + parse MB/s (synthetic GGUF)
+//   5. MoE exec  : synthetic 8-expert/top-2 MoE prefill + decode tok/s, slot hits
+//   6. server    : in-process OpenAI server: /health req/s, /v1/completions latency
 //
 // Run: build-win/bin/test_component_perf.exe
 // ============================================================================
@@ -22,16 +24,30 @@
 #include "src/kernels/dispatch.h"
 #include "src/kv/kv_cache.h"
 #include "src/tokenizer/sampler.h"
+#include "src/server/openai_server.h"
 #include "tests/synthetic_gguf.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 #endif
 
 using Clock = std::chrono::steady_clock;
@@ -277,6 +293,193 @@ int main() {
     }
 
     moksha_close(ctx);
+
+    // ------------------------------------------------------------------
+    // 5. MoE exec: synthetic 2-layer 8-expert/top-2 MoE model: prefill +
+    //    decode throughput and expert-routing counters.
+    // ------------------------------------------------------------------
+    {
+        const std::string moe_s = moksha::test::temp_file_path("moksha_cperf_moe.gguf");
+        moksha::test::SynthModelSpec mspec{};
+        mspec.arch             = "qwen3moe";
+        mspec.n_layers         = 2;
+        mspec.d_model          = 256;
+        mspec.n_heads          = 4;
+        mspec.n_kv_heads       = 2;
+        mspec.head_dim_override = 64;
+        mspec.n_ff             = 512;
+        mspec.n_ff_exp         = 256;
+        mspec.n_experts        = 8;
+        mspec.n_experts_used   = 2;
+        mspec.n_shared_experts = 1;
+        CHECK(moksha::test::write_synthetic_model_gguf(moe_s.c_str(), mspec), "moe synth gguf");
+
+        moksha_config_t mcfg;
+        moksha_default_config(&mcfg);
+        mcfg.n_compute_threads = n_threads;
+        mcfg.enable_speculative = false;
+        mcfg.max_seq_len        = 512;
+        moksha_context_t* mctx = nullptr;
+        CHECK(moksha_open(moe_s.c_str(), &mcfg, &mctx) == MOKSHA_OK, "moe context open");
+        std::vector<float> mlogits(moksha_vocab_size(mctx));
+        const int32_t toks[32] = {3,10,17,24,31,38,45,52,59,66,73,80,87,94,101,108,
+                                    5,12,19,26,33,40,47,54,61,68,75,82,89,96,103,110};
+        // warmup
+        CHECK(moksha_prefill(mctx, toks, 32, mlogits.data()) == MOKSHA_OK, "moe warmup prefill");
+        moksha_reset_kv(mctx);
+        const auto mt0 = Clock::now();
+        CHECK(moksha_prefill(mctx, toks, 32, mlogits.data()) == MOKSHA_OK, "moe prefill");
+        const double mpre_ms = ms_since(mt0);
+
+        const auto md0 = Clock::now();
+        for (int i = 0; i < 16; ++i) {
+            CHECK(moksha_decode_step(mctx, toks[i], mlogits.data()) == MOKSHA_OK, "moe decode");
+        }
+        const double mdec_ms = ms_since(md0);
+        moksha_stats_t mst;
+        moksha_get_stats(mctx, &mst);
+        std::printf("  [moe     ] prefill 32 tok in %.2f ms (%.0f tok/s) | decode 16 tok in %.2f ms (%.0f tok/s) | slot hits %llu misses %llu\n",
+                    mpre_ms, 32.0 / (mpre_ms / 1000.0), mdec_ms, 16.0 / (mdec_ms / 1000.0),
+                    (unsigned long long)mst.physical_slot_hits, (unsigned long long)mst.physical_slot_misses);
+        moksha_close(mctx);
+        (void)std::remove(moe_s.c_str());
+    }
+
+    // ------------------------------------------------------------------
+    // 6. Server: OpenAI-compatible HTTP server in-process (Windows
+    //    implementation via http_win32.cpp). Measure request parsing +
+    //    dispatch + response rendering for /health and /v1/completions.
+    // ------------------------------------------------------------------
+    {
+        moksha_config_t scfg;
+        moksha_default_config(&scfg);
+        scfg.n_compute_threads = n_threads;
+        scfg.enable_speculative = false;
+        scfg.max_seq_len        = 512;
+        moksha_context_t* sctx = nullptr;
+        CHECK(moksha_open(gguf_s.c_str(), &scfg, &sctx) == MOKSHA_OK, "server ctx open");
+
+        moksha::server::ServerOptions opts;
+        opts.model_path = gguf_s.c_str();
+        opts.model_id   = "cperf";
+        opts.host       = "127.0.0.1";
+        opts.port       = 0;
+        opts.max_tokens_cap     = 8;
+        opts.default_max_tokens = 1;
+
+        moksha::server::OpenAIServer server;
+        char serr[256] = {0};
+        CHECK(server.start(sctx, opts, serr, sizeof(serr)), "server start");
+        const uint16_t sport = server.port();
+        std::thread serve_th([&server]() { server.serve_loop(); });
+
+#if defined(_WIN32)
+        WSADATA wsa{};
+        (void)::WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+        auto http_call = [](uint16_t port, const char* method, const char* path,
+                             const char* body) -> std::pair<int, std::string> {
+            int fd = -1;
+            for (int attempt = 0; attempt < 200 && fd < 0; ++attempt) {
+#if defined(_WIN32)
+                SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+                if (s == INVALID_SOCKET) break;
+                sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port   = htons(port);
+                a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) fd = static_cast<int>(s);
+                else { ::closesocket(s); ::Sleep(2); }
+#else
+                int s = ::socket(AF_INET, SOCK_STREAM, 0);
+                if (s < 0) break;
+                sockaddr_in a{};
+                a.sin_family = AF_INET;
+                a.sin_port   = htons(port);
+                a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (::connect(s, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) fd = s;
+                else { ::close(s); ::usleep(2000); }
+#endif
+            }
+            if (fd < 0) return {-1, ""};
+            std::string req;
+            req += method; req += " "; req += path; req += " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n";
+            if (body) {
+                req += "Content-Type: application/json\r\nContent-Length: ";
+                req += std::to_string(std::strlen(body));
+                req += "\r\n";
+            }
+            req += "\r\n";
+            if (body) req += body;
+            size_t off = 0;
+            while (off < req.size()) {
+#if defined(_WIN32)
+                const int n = ::send(static_cast<SOCKET>(fd), req.data() + off, (int)(req.size() - off), 0);
+#else
+                const int n = (int)::send(fd, req.data() + off, req.size() - off, 0);
+#endif
+                if (n <= 0) break;
+                off += (size_t)n;
+            }
+            std::string raw;
+            char buf[4096];
+            for (;;) {
+#if defined(_WIN32)
+                const int n = ::recv(static_cast<SOCKET>(fd), buf, sizeof(buf), 0);
+#else
+                const int n = (int)::recv(fd, buf, sizeof(buf), 0);
+#endif
+                if (n <= 0) break;
+                raw.append(buf, (size_t)n);
+            }
+#if defined(_WIN32)
+            ::closesocket(static_cast<SOCKET>(fd));
+#else
+            ::close(fd);
+#endif
+            int status = 0;
+            const size_t sp = raw.find(' ');
+            if (sp != std::string::npos) status = std::atoi(raw.c_str() + sp + 1);
+            const size_t hdr = raw.find("\r\n\r\n");
+            return {status, hdr == std::string::npos ? raw : raw.substr(hdr + 4)};
+        };
+
+        // Warm-up one of each so lazy allocations are not timed.
+        {
+            auto h = http_call(sport, "GET", "/health", nullptr);
+            CHECK(h.first == 200, "server /health warmup");
+        }
+        constexpr int kHealthIters = 200;
+        const auto ht0 = Clock::now();
+        for (int i = 0; i < kHealthIters; ++i) {
+            auto h = http_call(sport, "GET", "/health", nullptr);
+            CHECK(h.first == 200, "server /health");
+        }
+        const double hms = ms_since(ht0);
+        std::printf("  [server  ] GET /health: %d req in %.2f ms | %.1f us/req | %.0f req/s\n",
+                    kHealthIters, hms, hms * 1000.0 / kHealthIters, kHealthIters / (hms / 1000.0));
+
+        const char* cbody = "{\"model\":\"cperf\",\"prompt\":\"the model\",\"max_tokens\":1,\"temperature\":0}";
+        constexpr int kCompIters = 10;
+        std::vector<double> comp_us;
+        for (int i = 0; i < kCompIters; ++i) {
+            const auto t0 = Clock::now();
+            auto r = http_call(sport, "POST", "/v1/completions", cbody);
+            CHECK(r.first == 200, "server /v1/completions");
+            comp_us.push_back(ms_since(t0) * 1000.0);
+        }
+        std::sort(comp_us.begin(), comp_us.end());
+        std::printf("  [server  ] POST /v1/completions (max_tokens=1): %d req | median %.1f us | %.0f req/s\n",
+                    kCompIters, comp_us[comp_us.size() / 2], 1e6 / comp_us[comp_us.size() / 2]);
+
+        server.request_stop();
+        serve_th.join();
+#if defined(_WIN32)
+        ::WSACleanup();
+#endif
+        moksha_close(sctx);
+    }
+
     (void)std::remove(gguf_s.c_str());
     std::printf("=== COMPONENT PERF HARNESS PASSED ===\n");
     return 0;

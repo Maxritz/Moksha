@@ -1140,3 +1140,17 @@ Results:
 - Llama-3.2-1B Q8_0 greedy 24 tokens matches llama.cpp exactly ("The capital of
   France is Paris. The Eiffel Tower is located in Paris. ...").
 - ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS.
+
+### 14.26 Component-perf harness extended: MoE + server (2027-01-01)
+
+tests/test_component_perf.cpp now also measures the two remaining AGENTS.md
+components:
+- MoE exec: synthetic 2-layer qwen3moe 8-expert/top-2 synthetic model:
+  prefill 32 tok in ~1.2-1.5 ms (~21-27k tok/s), decode 16 tok in ~1.2-1.4 ms
+  (~11-13k tok/s), physical slot hits 92 / misses 0.
+- Server: in-process OpenAI server on Windows (OpenAIServer + http_win32.cpp):
+  GET /health 200 req in 47-62 ms (~3.2-4.2k req/s, ~240-310 us/req);
+  POST /v1/completions (max_tokens=1) median ~0.77-0.79 ms (~1.3k req/s).
+Also verified moksha-serve.exe on Windows answers /health 200 and
+/v1/completions 200 with Tiny-Moe.Q4_K_M.
+ctest 47/47 passed.
