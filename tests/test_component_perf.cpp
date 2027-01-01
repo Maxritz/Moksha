@@ -24,6 +24,9 @@
 #include "src/kernels/dispatch.h"
 #include "src/kv/kv_cache.h"
 #include "src/tokenizer/sampler.h"
+#include "src/pal/pal.h"
+#include "src/server/chat_template.h"
+#include "src/server/json.h"
 #include "src/server/openai_server.h"
 #include "tests/synthetic_gguf.h"
 
@@ -534,6 +537,168 @@ int main() {
             pool.shutdown();
         }
         (void)g_sink.load();
+    }
+
+    // ------------------------------------------------------------------
+    // 8. PAL microbenchmarks: monotonic_ns overhead, mmap/pread throughput,
+    //    futex wake round-trip. Covers COMPONENT_AUDIT §1.1/§1.2 items.
+    // ------------------------------------------------------------------
+    {
+        constexpr int kClockIters = 1000000;
+        uint64_t cs = 0;
+        const auto ct0 = Clock::now();
+        for (int i = 0; i < kClockIters; ++i) cs += moksha::pal::monotonic_ns();
+        const double cns = ms_since(ct0) * 1e6 / kClockIters;
+        CHECK(cs != 0, "monotonic_ns sink");
+        std::printf("  [pal     ] monotonic_ns: %.1f ns/call\n", cns);
+
+        // mmap + pread throughput on a 16 MiB temp file.
+        const std::string pal_path = moksha::test::temp_file_path("moksha_cperf_pal.bin");
+        constexpr size_t kPalBytes = 16u << 20;
+        {
+            FILE* f = std::fopen(pal_path.c_str(), "wb");
+            std::vector<uint8_t> chunk(1u << 20);
+            for (size_t i = 0; i < chunk.size(); ++i) chunk[i] = (uint8_t)(i * 131u + 7u);
+            bool ok = f != nullptr;
+            for (size_t off = 0; ok && off < kPalBytes; off += chunk.size()) {
+                ok = std::fwrite(chunk.data(), 1, chunk.size(), f) == chunk.size();
+            }
+            if (f) std::fclose(f);
+            CHECK(ok, "pal bench file write");
+        }
+        moksha::pal::FileHandle fh{};
+        CHECK(moksha::pal::file_open(pal_path.c_str(), /*enable_mmap=*/true, /*try_direct_io=*/false, &fh),
+              "pal file_open");
+        if (fh.mapped_base) {
+            uint64_t sink = 0;
+            double best_gbs = 0;
+            for (int it = 0; it < 5; ++it) {
+                const auto t0 = Clock::now();
+                const uint8_t* p = static_cast<const uint8_t*>(fh.mapped_base);
+                for (size_t i = 0; i < kPalBytes; i += 64) sink += p[i];
+                const double ms = ms_since(t0);
+                const double gbs = (double)kPalBytes / 1e9 / (ms / 1000.0);
+                if (gbs > best_gbs) best_gbs = gbs;
+            }
+            std::printf("  [pal     ] mmap read: %.2f MiB in best run | %.2f GB/s (sum sink=%llu)\n",
+                        kPalBytes / 1048576.0, best_gbs, (unsigned long long)sink);
+        } else {
+            std::printf("  [pal     ] mmap read: not available (no mapped_base)\n");
+        }
+        {
+            std::vector<uint8_t> buf(1u << 20);
+            double best_gbs = 0;
+            bool ok = true;
+            for (int it = 0; it < 5; ++it) {
+                const auto t0 = Clock::now();
+                for (size_t off = 0; off < kPalBytes; off += buf.size()) {
+                    ok &= moksha::pal::file_pread_sync(&fh, buf.data(), buf.size(), off, false);
+                }
+                const double ms = ms_since(t0);
+                const double gbs = (double)kPalBytes / 1e9 / (ms / 1000.0);
+                if (gbs > best_gbs) best_gbs = gbs;
+            }
+            CHECK(ok, "pal file_pread_sync");
+            std::printf("  [pal     ] pread(1 MiB chunks): %.2f MiB | %.2f GB/s\n",
+                        kPalBytes / 1048576.0, best_gbs);
+        }
+        moksha::pal::file_close(&fh);
+        (void)std::remove(pal_path.c_str());
+
+        // futex wake round-trip (two threads ping-pong).
+        {
+            std::atomic<uint32_t> turn{0};
+            std::atomic<bool> ready{false};
+            constexpr int kPingPong = 2000;
+            auto wait_until = [&turn](uint32_t want) {
+                for (;;) {
+                    const uint32_t v = turn.load(std::memory_order_acquire);
+                    if (v == want) return;
+                    moksha::pal::futex_wait(reinterpret_cast<volatile uint32_t*>(&turn), v);
+                }
+            };
+            std::thread worker([&]() {
+                ready.store(true, std::memory_order_release);
+                for (int i = 0; i < kPingPong; ++i) {
+                    const uint32_t want = (uint32_t)(2 * i + 1);
+                    wait_until(want);
+                    turn.store(want + 1, std::memory_order_release);
+                    moksha::pal::futex_wake_one(reinterpret_cast<volatile uint32_t*>(&turn));
+                }
+            });
+            while (!ready.load(std::memory_order_acquire)) {}
+            const auto ft0 = Clock::now();
+            for (int i = 0; i < kPingPong; ++i) {
+                const uint32_t want = (uint32_t)(2 * i + 1);
+                turn.store(want, std::memory_order_release);
+                moksha::pal::futex_wake_one(reinterpret_cast<volatile uint32_t*>(&turn));
+                wait_until(want + 1);
+            }
+            worker.join();
+            const double ns = ms_since(ft0) * 1e6 / (2.0 * kPingPong);
+            std::printf("  [pal     ] futex ping-pong: %.0f ns per wake round-trip\n", ns);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 9. Server parse / render cost: JSON chat request parse, chat
+    //    template render and JSON response writer.
+    // ------------------------------------------------------------------
+    {
+        const char* chat_req =
+            "{\"model\":\"m\",\"messages\":["
+            "{\"role\":\"system\",\"content\":\"You are a helpful assistant.\"},"
+            "{\"role\":\"user\",\"content\":\"Explain Hadamard KV caches and quantization in detail.\"}],"
+            "\"temperature\":0.7,\"top_p\":0.95,\"max_tokens\":256,\"stream\":false}";
+        const size_t req_len = std::strlen(chat_req);
+        constexpr int kParseIters = 50000;
+        char jerr[128];
+        moksha::json::Doc doc;
+        const auto jp0 = Clock::now();
+        for (int i = 0; i < kParseIters; ++i) {
+            CHECK(doc.parse(chat_req, req_len, jerr, sizeof(jerr)), "server JSON parse");
+            doc.reset();
+        }
+        const double jpns = ms_since(jp0) * 1e6 / kParseIters;
+        std::printf("  [server  ] JSON parse %.0f B request: %.0f ns/req (%.0f MB/s)\n",
+                    (double)req_len, jpns, (double)req_len / (jpns * 1e-9) / 1e6);
+
+        const char sys_c[] = "You are a helpful assistant.";
+        const char usr_c[] = "Explain Hadamard KV caches and quantization in detail.";
+        const moksha::server::MessageIn msgs[2] = {
+            {"system", 6, sys_c, sizeof(sys_c) - 1},
+            {"user", 4, usr_c, sizeof(usr_c) - 1},
+        };
+        moksha::server::RenderOptions ropts{};
+        moksha::server::StringBuilder sb;
+        constexpr int kRenderIters = 50000;
+        size_t rendered_len = 0;
+        const auto rr0 = Clock::now();
+        for (int i = 0; i < kRenderIters; ++i) {
+            sb.len = 0;
+            CHECK(moksha::server::render(msgs, 2, moksha::server::ChatStyle::ChatML, ropts, &sb, nullptr),
+                  "chat template render");
+            rendered_len = sb.len;
+        }
+        const double rrns = ms_since(rr0) * 1e6 / kRenderIters;
+        sb.destroy();
+        std::printf("  [server  ] chat template render (%zu B, ChatML): %.0f ns/req\n", rendered_len, rrns);
+
+        constexpr int kWriteIters = 50000;
+        const char* tok_txt = " Paris is the capital of France.";
+        moksha::json::Writer w;
+        const auto jw0 = Clock::now();
+        for (int i = 0; i < kWriteIters; ++i) {
+            w.clear();
+            w.raw("{\"id\":\"cmpl-0001\",\"object\":\"text_completion\",\"created\":1700000000,");
+            w.raw("\"model\":\"cperf\",\"choices\":[{\"index\":0,\"text\":");
+            w.write_string(tok_txt, std::strlen(tok_txt));
+            w.raw(",\"logprobs\":null,\"finish_reason\":\"length\"}],");
+            w.raw("\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":8,\"total_tokens\":19}}");
+        }
+        const size_t resp_len = w.size();
+        const double jwns = ms_since(jw0) * 1e6 / kWriteIters;
+        std::printf("  [server  ] JSON response write (%zu B): %.0f ns/req\n", resp_len, jwns);
     }
 
     (void)std::remove(gguf_s.c_str());

@@ -347,10 +347,16 @@ void futex_wake_all(volatile uint32_t* addr) { WakeByAddressAll(const_cast<uint3
 void futex_wake_one(volatile uint32_t* addr) { WakeByAddressSingle(const_cast<uint32_t*>(addr)); }
 
 uint64_t monotonic_ns() noexcept {
-    LARGE_INTEGER freq{}, cnt{};
-    QueryPerformanceFrequency(&freq);
+    // QueryPerformanceFrequency is a constant for the process; cache it in a
+    // function-local static (same value, avoids a kernel call per timestamp).
+    static const double freq_d = []() noexcept -> double {
+        LARGE_INTEGER f{};
+        QueryPerformanceFrequency(&f);
+        return (f.QuadPart > 0) ? static_cast<double>(f.QuadPart) : 1.0;
+    }();
+    LARGE_INTEGER cnt{};
     QueryPerformanceCounter(&cnt);
-    return static_cast<uint64_t>((static_cast<double>(cnt.QuadPart) * 1e9) / static_cast<double>(freq.QuadPart));
+    return static_cast<uint64_t>((static_cast<double>(cnt.QuadPart) * 1e9) / freq_d);
 }
 
 uint64_t system_total_ram_bytes() noexcept {

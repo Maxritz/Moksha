@@ -30,7 +30,7 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 ### 1.1 `pal.h` (interface)
 - [ ] Contract audit: clock, alloc, mmap/file IO, futex, NUMA/affinity, huge pages. Doxygen: each API pre/post/units.
 ### 1.2 `pal_windows.cpp`
-- [ ] Harness: monotonic_ns resolution/overhead; aligned alloc; mmap/read throughput; futex/wake latency.
+- [x] Harness: monotonic_ns resolution/overhead; aligned alloc; mmap/read throughput; futex/wake latency. (14.36: test_component_perf [pal]: monotonic_ns ~25 ns/call (QPF cached), mmap read 77-80 GB/s, pread 1 MiB chunks 24-25 GB/s, futex ping-pong ~250 ns round-trip. Aligned alloc not separately timed.)
 - [~] Evidence: used by all benches; direct-IO path inspected (TODO P0). Missing: dedicated microbench.
 ### 1.3 `pal_linux.cpp` / `pal_android.cpp`
 - [ ] Portability compile check (Linux CI/cross). Not measured on this Windows session.
@@ -164,11 +164,11 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 ## 12. Server (`src/server/*`)
 ### 12.1 `http.cpp` / `http_win32.cpp` / `http.h`
 - [~] Win32 server builds and /health responds.
-- [ ] Harness: req/s, latency, streaming overhead.
+- [~] Harness: req/s, latency, streaming overhead. (14.36: GET /health 200 req in 47-52 ms = ~4.0k req/s, 236-261 us/req; POST /v1/completions max_tokens=1 median 0.57-0.61 ms = ~1.65-1.77k req/s; streaming overhead not measured)
 ### 12.2 `openai_server.cpp/h`
-- [ ] Harness: request parse/dispatch/stream throughput.
+- [~] Harness: request parse/dispatch/stream throughput. (14.36: completions request throughput measured in test_component_perf; SSE streaming throughput not measured)
 ### 12.3 `chat_template.cpp/h` / `json.cpp/h`
-- [ ] Harness: parse/render cost.
+- [x] Harness: parse/render cost. (14.36: JSON parse 231 B chat request ~1303 ns/req (177 MB/s); ChatML render 162 B ~58 ns/req; JSON response write 258 B ~59 ns/req)
 
 ## 13. End-to-end model matrix (real decode proof)
 - [x] `E:\Tiny-Moe.Q4_K_M.gguf` 4T/6T/12T measured (overhead-dominated, 146-155 tok/s).
@@ -1479,3 +1479,28 @@ Measured (Windows, 5600X, 12T):
 
 Verification: ctest 50/50, gateA PASS, selfcheck ALL PASS, test_iq PASS,
 s1-mini hash unchanged (D0DC4721...).
+
+### 14.36 PAL microbenchmarks + server parse/render cost harness (2027-01-01)
+
+Extended tests/test_component_perf.cpp with sections 8 (PAL) and 9 (server):
+
+PAL ([pal] lines, Windows 5600X):
+- monotonic_ns overhead: ~25.5 ns/call (QueryPerformanceFrequency cached
+  in a function-local static in src/pal/pal_windows.cpp; same operation order
+  so the returned values are unchanged).
+- mmap read of a 16 MiB temp file: 76.7-80.2 GB/s (best of 5).
+- pread in 1 MiB chunks: 23.8-25.4 GB/s.
+- futex ping-pong (WaitOnAddress/WakeByAddressSingle): ~246-258 ns per wake
+  round-trip.
+
+Server parse/render:
+- JSON parse of a 231-byte OpenAI chat request: 1303-1331 ns/req (~177 MB/s).
+- chat_template render (ChatML, system+user, 162 B): 58-59 ns/req.
+- JSON response writer (258 B completion response): 56-59 ns/req.
+
+Server throughput measured by the existing section 6:
+- GET /health: 200 req in 47-52 ms = 3.8-4.2k req/s, 236-261 us/req.
+- POST /v1/completions (max_tokens=1): median 0.57-0.61 ms, ~1.65-1.77k req/s.
+
+Verification: test_component_perf exit 0, ctest 50/50, gateA PASS,
+selfcheck ALL PASS, test_iq PASS, s1-mini hash unchanged (D0DC4721...).
