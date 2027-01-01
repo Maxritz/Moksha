@@ -142,19 +142,20 @@ n_val  = a.id(); a.op(61, t_uint, n_val, n_p)
 k_p    = a.id(); a.op(65, p_pc_u, k_p, var_pc, c_u2)
 k_val  = a.id(); a.op(61, t_uint, k_val, k_p)
 
-mb     = a.id(); a.op(134, t_uint, mb, m_val, c_u4)       # mb = M / 4
+mp3    = a.id(); a.op(128, t_uint, mp3, m_val, c_u3)      # M + 3
+mb     = a.id(); a.op(134, t_uint, mb, mp3, c_u4)         # mb = ceil(M/4)
 # M < 4 guard: if M < 4 -> mb == 0 -> div by zero. All cases have M >= 263,
-# but keep it total: mb = max(M/4, 1) via OpExtInst UMin on (M/4, ...)? Use
-# branchless: mb_bad = mb == 0; mb = select? Simplest legal: OpExtInst
-# GLSL.std.450 UMax(39... no UMax=40). mb = UMax(mb, 1).
+# but keep it total: mb = UMax(mb, 1) below guards mb == 0.
+# NOTE: mb = ceil(M/4) = (M+3)/4 - floor(M/4) under-covers the last partial
+# 4-row block (measured: odd_263x17x4099 FAILed with rows 260..262 unwritten).
 glsl   = a.id()  # placeholder, replaced below (we need the import id first)
 # (fix: use set_g for ext insts)
-mb = mb  # keep
+mb = mb  # keep (ceil above; UMax(mb,1) still guards mb == 0)
 # GLSL.std.450 instruction numbers verified against the SDK assembler
 # (spirv-as symbolic -> spirv-dis raw): UMax = 41, UMin = 38. The set starts
 # at 1 = Round, so the naive 40/39 guess is off by one and spirv-val rejects
 # FMax-vs-uint (the old comment even said "FMax").
-mb_max = a.id(); a.op(12, t_uint, mb_max, set_g, 41, mb, c_u1)  # mb = max(M/4,1)
+mb_max = a.id(); a.op(12, t_uint, mb_max, set_g, 41, mb, c_u1)  # mb = max(ceil(M/4),1)
 mb = mb_max
 tok   = a.id(); a.op(134, t_uint, tok, gid, mb)           # tok = gid / mb
 rb    = a.id(); a.op(137, t_uint, rb, gid, mb)            # rb  = gid % mb

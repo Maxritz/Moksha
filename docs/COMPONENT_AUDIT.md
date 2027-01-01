@@ -811,3 +811,12 @@ runs, compute family 1):
 Note: moksha-vk-gemm-check exits 1 on the speedup<1 path - cosmetic
 (exit code conflates "verify failed" with "GPU slower than CPU");
 left as-is, the PASS/FAIL line is authoritative.
+
+ADDENDUM (same day): the S7 harness verify-all caught a REAL edge bug
+the divisible-by-4 A/B shapes masked: the shader used mb = M/4 (floor),
+so odd_263x17x4099 FAILed with rel 6.66e-01 - rows 260..262 never
+written. Fixed to mb = ceil(M/4) = (M+3)/4 (host dispatch math in both
+harnesses already used ceil). Re-validated spirv-val clean (706 words)
+and verify-all PASS (odd case rel 1.81e-06). The A/B verdict (not
+faster, not adopted) stands - this fix only makes the record correct
+for whoever picks the candidate up.

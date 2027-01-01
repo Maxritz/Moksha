@@ -224,6 +224,7 @@ struct VkMemoryBarrier {
 
 // The SPIR-V module under test (baseline impl).
 #include "../src/kernels/vulkan/vk_spirv_gemm.h"
+#include "../src/kernels/vulkan/vk_spirv_gemm_tiled.h"
 
 // CPU references, both self-contained (no moksha_lib):
 //  O0 = independent float64 oracle (o0_gemm below).
@@ -681,7 +682,11 @@ int main(int argc, char** argv) {
             std::printf("[%s] FAIL query pool\n", C.name); ++fails; continue;
         }
 
-        const uint32_t groups = (C.M * C.N + 63u) / 64u;
+        // baseline: 1 output per invocation -> ceil(M*N/64) groups.
+        // tiled   : 1 invocation = 4 W-rows x 1 token -> N * ceil(M/4).
+        const uint32_t mb_tiled     = (C.M + 3u) / 4u;
+        const uint32_t groups_tiled = ((C.N * mb_tiled) + 63u) / 64u;
+        const uint32_t groups = use_tiled ? groups_tiled : ((C.M * C.N + 63u) / 64u);
         const uint32_t pc[3] = {C.M, C.N, C.K};
 
         // One GPU round: [reset] [ts0] dispatch [barrier] [ts1]; host reads Y.
@@ -780,7 +785,8 @@ int main(int argc, char** argv) {
                 return h; }();
             std::printf("[%s] verify: O0 max=%.3e rel=%.2e (tol %.0e) -> %s | O1-vs-O0 rel=%.2e | dev %.3f ms\n",
                         C.name, m0, rel0, C.tol_rel, pass ? "PASS" : "FAIL", rel1, dev_ms);
-            emit_probe({"vk_spirv_gemm.h", "baseline", C.name, w_bytes + x_bytes, y_bytes, 1,
+            emit_probe({"vk_spirv_gemm.h", use_tiled ? "tiled" : "baseline", C.name,
+                        w_bytes + x_bytes, y_bytes, 1,
                         (uint64_t)(dev_ms * 1e6), csum, pass ? "verify_pass" : "verify_fail"});
             rel = rel0;
         }
@@ -848,7 +854,8 @@ int main(int argc, char** argv) {
                         gh * 1e3, gh_mad * 1e3, gf_host, ovh_ms, ovh_host * 1e3);
             std::printf("           CPU 1T           %8.3f ms (MAD %.3f) %9.2f GFLOP/s | GPU/CPU %.1fx\n",
                         ct * 1e3, ct_mad * 1e3, gflop / ct, ct / (gd * 1e-3));
-            emit_probe({"vk_spirv_gemm.h", "baseline", C.name, w_bytes + x_bytes, y_bytes, 1,
+            emit_probe({"vk_spirv_gemm.h", use_tiled ? "tiled" : "baseline", C.name,
+                        w_bytes + x_bytes, y_bytes, 1,
                         (uint64_t)(gd * 1e6), 0u, "bench"});
             ++benches;
         }
