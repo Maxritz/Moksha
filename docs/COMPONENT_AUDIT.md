@@ -1076,3 +1076,41 @@ pass): Q8_0 batch vs gemv max diff 3.05e-05, BF16 wide max diff 9.16e-05
 
 Verification: ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS,
 Gate BN 29/29.
+
+### 14.24 Remaining IQ batch GEMM branches (IQ3_XXS/IQ2_XXS/IQ2_XS/IQ2_S/IQ1_S/IQ1_M) (2027-01-01)
+
+All six remaining IQ formats that had AVX2 GEMV kernels but no batch branch
+(per-token fallthrough) got decode-once batch branches in
+`avx2_gemm_batch_rows` (src/kernels/x86_avx2_vnni/gemv_vnni.cpp), each
+mirroring its GEMV kernel's exact integer reductions, scale order and
+double accumulation:
+- IQ3_XXS (MOKSHA_NO_IQ3XXS_BATCH=1 disables)
+- IQ2_XXS (MOKSHA_NO_IQ2XXS_BATCH=1)
+- IQ2_XS  (MOKSHA_NO_IQ2XS_BATCH=1)
+- IQ2_S   (MOKSHA_NO_IQ2S_BATCH=1)
+- IQ1_S   (MOKSHA_NO_IQ1S_BATCH=1)
+- IQ1_M   (MOKSHA_NO_IQ1M_BATCH=1)
+
+Kernel harness (rows=256 k=4096, B=1 -> B=32 GFLOP/s, all B=8 batch-vs-gemv
+bit-identical [OK]):
+- IQ2_XXS 30.4 -> 73.5
+- IQ2_XS  27.8 -> 85.9
+- IQ2_S   32.5 -> 72.5
+- IQ3_XXS 25.3 -> 70.8
+- IQ1_S   22.8 -> 67.3
+- IQ1_M   18.7 -> 43.8
+
+Real models (1724/1725-token prompt, single-run prefill tok/s before -> after,
+and 3-pair paired median with hash check):
+- s1-mini-IQ3_XS (IQ3_XXS+IQ3_S): 116.1 -> 170.8 tok/s; paired median -26.0%
+  (25.8, 26.0, 27.4), HASH-IDENTICAL (3B591F9C...)
+- s1-mini-IQ3_XXS (IQ2_S+IQ3_XXS+IQ3_S): 98.6 -> 167.4 tok/s; paired median
+  -35.9% (35.8, 36.9, 35.9), HASH-IDENTICAL (0B1E6847...)
+- Qwen2-1.5B-Instruct IQ1_M (IQ1_M+IQ2_XXS+Q4_K+Q2_K): 34.6 -> 77.7 tok/s;
+  paired median -50.7% (50.7, 50.9, 50.7), HASH-IDENTICAL (84EDC109...)
+
+Correctness: s1-mini-IQ3_XXS greedy text matches llama.cpp exactly; Qwen2-1.5B
+IQ1_M top-1 token matches llama.cpp (cos 0.9987, low-bit rounding differences).
+
+Verification: ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS,
+Gate BN 29/29, s1-mini hash unchanged (D0DC4721...).

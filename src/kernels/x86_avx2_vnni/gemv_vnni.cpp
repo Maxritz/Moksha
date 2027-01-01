@@ -2263,6 +2263,494 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     }
 
     // ------------------------------------------------------------------------
+    // IQ3_XXS batch GEMM (prefill path). Decode-once: per (row, superblock)
+    // build the 8 grid vectors, 8 sign masks and 8 scales once; per token only
+    // maddubs/madd and the double accumulation the GEMV uses.
+    // Contract: per token, acc += (double)(fp16(w.d)*x.d) * (double)hsum(sum12)
+    // over superblocks in order; y = (float)(0.25 * acc).
+    // A/B gate: MOKSHA_NO_IQ3XXS_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ3_XXS && x_q8k_batch != nullptr && (k % QK_K) == 0 &&
+        !getenv("MOKSHA_NO_IQ3XXS_BATCH")) {
+        const size_t nb = k / QK_K;
+        constexpr size_t kTokChunk = 64;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq3_xxs*>(w_base + r * row_bytes);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                double acc[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) acc[t] = 0.0;
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint8_t* q3  = b[i].qs;
+                    const uint8_t* gas = b[i].qs + QK_K/4;
+                    __m256i grid[8];
+                    __m256i sgn[8];
+                    short   ls[8];
+                    for (int p = 0; p < 4; ++p) {
+                        grid[2*p+0] = _mm256_set_epi32((int)iq3xxs_grid[q3[7]], (int)iq3xxs_grid[q3[6]],
+                                                       (int)iq3xxs_grid[q3[5]], (int)iq3xxs_grid[q3[4]],
+                                                       (int)iq3xxs_grid[q3[3]], (int)iq3xxs_grid[q3[2]],
+                                                       (int)iq3xxs_grid[q3[1]], (int)iq3xxs_grid[q3[0]]);
+                        q3 += 8;
+                        grid[2*p+1] = _mm256_set_epi32((int)iq3xxs_grid[q3[7]], (int)iq3xxs_grid[q3[6]],
+                                                       (int)iq3xxs_grid[q3[5]], (int)iq3xxs_grid[q3[4]],
+                                                       (int)iq3xxs_grid[q3[3]], (int)iq3xxs_grid[q3[2]],
+                                                       (int)iq3xxs_grid[q3[1]], (int)iq3xxs_grid[q3[0]]);
+                        q3 += 8;
+                        uint32_t aux32[2];
+                        std::memcpy(aux32, gas, 8); gas += 8;
+                        sgn[2*p+0] = _mm256_set_epi64x((long long)ksigns64[(aux32[0] >> 21) & 127],
+                                                       (long long)ksigns64[(aux32[0] >> 14) & 127],
+                                                       (long long)ksigns64[(aux32[0] >>  7) & 127],
+                                                       (long long)ksigns64[(aux32[0] >>  0) & 127]);
+                        sgn[2*p+1] = _mm256_set_epi64x((long long)ksigns64[(aux32[1] >> 21) & 127],
+                                                       (long long)ksigns64[(aux32[1] >> 14) & 127],
+                                                       (long long)ksigns64[(aux32[1] >>  7) & 127],
+                                                       (long long)ksigns64[(aux32[1] >>  0) & 127]);
+                        ls[2*p+0] = (short)(2u * (aux32[0] >> 28) + 1u);
+                        ls[2*p+1] = (short)(2u * (aux32[1] >> 28) + 1u);
+                    }
+                    const float dw = fp16_to_fp32(b[i].d);
+                    for (size_t t = 0; t < tc; ++t) {
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
+                        const int8_t* q8 = xb.qs;
+                        __m256i sumi1 = _mm256_setzero_si256();
+                        __m256i sumi2 = _mm256_setzero_si256();
+                        for (int p = 0; p < 4; ++p) {
+                            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(sgn[2*p+0], q8_1), sgn[2*p+0]);
+                            const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(sgn[2*p+1], q8_2), sgn[2*p+1]);
+                            const __m256i dot1 = _mm256_maddubs_epi16(grid[2*p+0], q8s_1);
+                            const __m256i dot2 = _mm256_maddubs_epi16(grid[2*p+1], q8s_2);
+                            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls[2*p+0])));
+                            sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls[2*p+1])));
+                        }
+                        const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                        const float d = dw * xb.d;
+                        acc[t] += (double)d * (double)hsum256_epi32(sum12);
+                    }
+                }
+                for (size_t t = 0; t < tc; ++t) {
+                    y_batch[(t0 + t) * y_stride + r] = (float)(0.25 * acc[t]);
+                }
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // IQ2_XXS batch GEMM (prefill path). Decode-once grid/sign/scale per
+    // (row, superblock).
+    // Contract: acc += 0.125 * (double)(fp16(w.d)*x.d) * (double)hsum(sum12);
+    // y = (float)acc.
+    // A/B gate: MOKSHA_NO_IQ2XXS_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ2_XXS && x_q8k_batch != nullptr && (k % QK_K) == 0 &&
+        !getenv("MOKSHA_NO_IQ2XXS_BATCH")) {
+        const size_t nb = k / QK_K;
+        constexpr size_t kTokChunk = 64;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq2_xxs*>(w_base + r * row_bytes);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                double acc[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) acc[t] = 0.0;
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint16_t* q2 = b[i].qs;
+                    __m256i grid[8];
+                    __m256i sgn[8];
+                    short   ls[8];
+                    for (int p = 0; p < 4; ++p) {
+                        uint32_t aux32[4];
+                        std::memcpy(aux32, q2, 4 * sizeof(uint32_t)); q2 += 8;
+                        const uint8_t* aux8 = (const uint8_t*)aux32;
+                        grid[2*p+0] = _mm256_set_epi64x((long long)iq2xxs_grid[aux8[3]], (long long)iq2xxs_grid[aux8[2]],
+                                                       (long long)iq2xxs_grid[aux8[1]], (long long)iq2xxs_grid[aux8[0]]);
+                        grid[2*p+1] = _mm256_set_epi64x((long long)iq2xxs_grid[aux8[11]], (long long)iq2xxs_grid[aux8[10]],
+                                                       (long long)iq2xxs_grid[aux8[9]], (long long)iq2xxs_grid[aux8[8]]);
+                        sgn[2*p+0] = _mm256_set_epi64x((long long)ksigns64[(aux32[1] >> 21) & 127],
+                                                       (long long)ksigns64[(aux32[1] >> 14) & 127],
+                                                       (long long)ksigns64[(aux32[1] >>  7) & 127],
+                                                       (long long)ksigns64[(aux32[1] >>  0) & 127]);
+                        sgn[2*p+1] = _mm256_set_epi64x((long long)ksigns64[(aux32[3] >> 21) & 127],
+                                                       (long long)ksigns64[(aux32[3] >> 14) & 127],
+                                                       (long long)ksigns64[(aux32[3] >>  7) & 127],
+                                                       (long long)ksigns64[(aux32[3] >>  0) & 127]);
+                        ls[2*p+0] = (short)(2u * (aux32[1] >> 28) + 1u);
+                        ls[2*p+1] = (short)(2u * (aux32[3] >> 28) + 1u);
+                    }
+                    const float dw = fp16_to_fp32(b[i].d);
+                    for (size_t t = 0; t < tc; ++t) {
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
+                        const int8_t* q8 = xb.qs;
+                        __m256i sumi1 = _mm256_setzero_si256();
+                        __m256i sumi2 = _mm256_setzero_si256();
+                        for (int p = 0; p < 4; ++p) {
+                            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8s_1 = _mm256_sub_epi8(_mm256_xor_si256(sgn[2*p+0], q8_1), sgn[2*p+0]);
+                            const __m256i q8s_2 = _mm256_sub_epi8(_mm256_xor_si256(sgn[2*p+1], q8_2), sgn[2*p+1]);
+                            const __m256i dot1 = _mm256_maddubs_epi16(grid[2*p+0], q8s_1);
+                            const __m256i dot2 = _mm256_maddubs_epi16(grid[2*p+1], q8s_2);
+                            sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls[2*p+0])));
+                            sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls[2*p+1])));
+                        }
+                        const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                        const float d = dw * xb.d;
+                        acc[t] += 0.125 * (double)d * (double)hsum256_epi32(sum12);
+                    }
+                }
+                for (size_t t = 0; t < tc; ++t) y_batch[(t0 + t) * y_stride + r] = (float)acc[t];
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // IQ2_XS batch GEMM (prefill path). Decode-once grid/sign/scale per
+    // (row, superblock).
+    // Contract: acc += 0.125 * (double)(fp16(w.d)*x.d) * (double)hsum(sum12);
+    // y = (float)acc.
+    // A/B gate: MOKSHA_NO_IQ2XS_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ2_XS && x_q8k_batch != nullptr && (k % QK_K) == 0 &&
+        !getenv("MOKSHA_NO_IQ2XS_BATCH")) {
+        static const char k_bss1[32] = {
+            0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02,
+            0x04,0x04,0x04,0x04,0x04,0x04,0x04,0x04, 0x06,0x06,0x06,0x06,0x06,0x06,0x06,0x06 };
+        static const char k_bss2[32] = {
+            0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08, 0x0a,0x0a,0x0a,0x0a,0x0a,0x0a,0x0a,0x0a,
+            0x0c,0x0c,0x0c,0x0c,0x0c,0x0c,0x0c,0x0c, 0x0e,0x0e,0x0e,0x0e,0x0e,0x0e,0x0e,0x0e };
+        static const uint8_t k_bsm[32] = {
+            0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,
+            0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80 };
+        static const uint8_t k_kbh[32] = {
+            0x00,0x80,0x80,0x00,0x80,0x00,0x00,0x80, 0x80,0x00,0x00,0x80,0x00,0x80,0x80,0x00,
+            0x00,0x80,0x80,0x00,0x80,0x00,0x00,0x80, 0x80,0x00,0x00,0x80,0x00,0x80,0x80,0x00 };
+        const __m256i bit_selector_mask    = _mm256_loadu_si256((const __m256i*)k_bsm);
+        const __m256i block_sign_shuffle_1 = _mm256_loadu_si256((const __m256i*)k_bss1);
+        const __m256i block_sign_shuffle_2 = _mm256_loadu_si256((const __m256i*)k_bss2);
+        const __m256i bit_helper           = _mm256_loadu_si256((const __m256i*)k_kbh);
+        const __m256i mone = _mm256_set1_epi8(1);
+        const __m256i m511 = _mm256_set1_epi16(511);
+        const __m128i m4 = _mm_set1_epi8(0xf);
+        const __m128i m1 = _mm_set1_epi8(1);
+        const size_t nb = k / QK_K;
+        constexpr size_t kTokChunk = 64;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq2_xs*>(w_base + r * row_bytes);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                double acc[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) acc[t] = 0.0;
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint16_t* q2 = b[i].qs;
+                    uint64_t aux64;
+                    std::memcpy(&aux64, b[i].scales, 8);
+                    __m128i stmp = _mm_set1_epi64x((long long)aux64);
+                    stmp = _mm_unpacklo_epi8(_mm_and_si128(stmp, m4), _mm_and_si128(_mm_srli_epi16(stmp, 4), m4));
+                    const __m128i scales = _mm_add_epi8(_mm_slli_epi16(stmp, 1), m1);
+
+                    __m256i grid[8];
+                    __m256i signs_all[8];
+                    __m256i sc_vec[8];
+                    for (int p = 0; p < 2; ++p) {
+                        const __m256i q2_data = _mm256_loadu_si256((const __m256i*)q2); q2 += 16;
+                        const __m256i aux_gindex = _mm256_and_si256(q2_data, m511);
+                        const uint16_t* gindex = (const uint16_t*)&aux_gindex;
+                        const __m256i partial_sign_bits        = _mm256_srli_epi16(q2_data, 9);
+                        const __m256i partial_sign_bits_upper  = _mm256_srli_epi16(q2_data, 13);
+                        const __m256i partial_sign_bits_for_counting = _mm256_xor_si256(partial_sign_bits, partial_sign_bits_upper);
+                        const __m256i odd_bits = _mm256_shuffle_epi8(bit_helper, partial_sign_bits_for_counting);
+                        const __m256i full_sign_bits = _mm256_or_si256(partial_sign_bits, odd_bits);
+                        grid[4*p+0] = _mm256_set_epi64x((long long)iq2xs_grid[gindex[3]], (long long)iq2xs_grid[gindex[2]], (long long)iq2xs_grid[gindex[1]], (long long)iq2xs_grid[gindex[0]]);
+                        grid[4*p+1] = _mm256_set_epi64x((long long)iq2xs_grid[gindex[7]], (long long)iq2xs_grid[gindex[6]], (long long)iq2xs_grid[gindex[5]], (long long)iq2xs_grid[gindex[4]]);
+                        grid[4*p+2] = _mm256_set_epi64x((long long)iq2xs_grid[gindex[11]], (long long)iq2xs_grid[gindex[10]], (long long)iq2xs_grid[gindex[9]], (long long)iq2xs_grid[gindex[8]]);
+                        grid[4*p+3] = _mm256_set_epi64x((long long)iq2xs_grid[gindex[15]], (long long)iq2xs_grid[gindex[14]], (long long)iq2xs_grid[gindex[13]], (long long)iq2xs_grid[gindex[12]]);
+                        const __m128i full_signs_l = _mm256_castsi256_si128(full_sign_bits);
+                        const __m128i full_signs_h = _mm256_extractf128_si256(full_sign_bits, 1);
+                        const __m256i full_signs_1 = _mm256_set_m128i(full_signs_l, full_signs_l);
+                        const __m256i full_signs_2 = _mm256_set_m128i(full_signs_h, full_signs_h);
+                        __m256i signs;
+                        signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_1);
+                        signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                        signs_all[4*p+0] = _mm256_or_si256(signs, mone);
+                        signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_2);
+                        signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                        signs_all[4*p+1] = _mm256_or_si256(signs, mone);
+                        signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_1);
+                        signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                        signs_all[4*p+2] = _mm256_or_si256(signs, mone);
+                        signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_2);
+                        signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
+                        signs_all[4*p+3] = _mm256_or_si256(signs, mone);
+                        for (int j = 0; j < 4; ++j) {
+                            sc_vec[4*p+j] = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, scale_shuffle_epi8(4*p+j)));
+                        }
+                    }
+                    const float dw = fp16_to_fp32(b[i].d);
+                    for (size_t t = 0; t < tc; ++t) {
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
+                        const int8_t* q8 = xb.qs;
+                        __m256i sumi1 = _mm256_setzero_si256();
+                        __m256i sumi2 = _mm256_setzero_si256();
+                        for (int j = 0; j < 8; ++j) {
+                            const __m256i xv = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8s = _mm256_sign_epi8(xv, signs_all[j]);
+                            const __m256i dot = _mm256_maddubs_epi16(grid[j], q8s);
+                            if (j & 1) sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot, sc_vec[j]));
+                            else        sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot, sc_vec[j]));
+                        }
+                        const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                        const float d = dw * xb.d;
+                        acc[t] += 0.125 * (double)d * (double)hsum256_epi32(sum12);
+                    }
+                }
+                for (size_t t = 0; t < tc; ++t) y_batch[(t0 + t) * y_stride + r] = (float)acc[t];
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // IQ2_S batch GEMM (prefill path). Decode-once grid/sign/scale per
+    // (row, superblock).
+    // Contract: acc += 0.125 * (double)(fp16(w.d)*x.d) * (double)hsum(sum12);
+    // y = (float)acc.
+    // A/B gate: MOKSHA_NO_IQ2S_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ2_S && x_q8k_batch != nullptr && (k % QK_K) == 0 &&
+        !getenv("MOKSHA_NO_IQ2S_BATCH")) {
+        static const uint8_t k_mask1[32] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00, 0x01,0x01,0x01,0x01,0x01,0x01,0x01,0x01,
+                                            0x02,0x02,0x02,0x02,0x02,0x02,0x02,0x02, 0x03,0x03,0x03,0x03,0x03,0x03,0x03,0x03};
+        static const uint8_t k_mask2[32] = {0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80,
+                                            0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80, 0x01,0x02,0x04,0x08,0x10,0x20,0x40,0x80};
+        const __m128i m4 = _mm_set1_epi8(0xf);
+        const __m128i m1 = _mm_set1_epi8(1);
+        const __m256i mask1 = _mm256_loadu_si256((const __m256i*)k_mask1);
+        const __m256i mask2 = _mm256_loadu_si256((const __m256i*)k_mask2);
+        const size_t nb = k / QK_K;
+        constexpr size_t kTokChunk = 64;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq2_s*>(w_base + r * row_bytes);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                double acc[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) acc[t] = 0.0;
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint8_t* qs = b[i].qs;
+                    const uint8_t* qh = b[i].qh;
+                    const uint16_t* signs = (const uint16_t*)(b[i].qs + QK_K/8);
+                    uint64_t aux64;
+                    std::memcpy(&aux64, b[i].scales, 8);
+                    const __m128i scales8 = _mm_add_epi8(_mm_slli_epi16(_mm_and_si128(_mm_set_epi64x((long long)(aux64 >> 4), (long long)aux64), m4), 1), m1);
+                    const __m256i scales16 = _mm256_cvtepi8_epi16(scales8);
+
+                    __m256i grid[8];
+                    __m256i sgn[8];
+                    __m256i sc_vec[8];
+                    for (int pair = 0; pair < 4; ++pair) {
+                        const int ib32 = 2 * pair;
+                        const __m256i q2_1 = _mm256_set_epi64x((long long)iq2s_grid[qs[3] | ((qh[ib32+0] << 2) & 0x300)],
+                                                               (long long)iq2s_grid[qs[2] | ((qh[ib32+0] << 4) & 0x300)],
+                                                               (long long)iq2s_grid[qs[1] | ((qh[ib32+0] << 6) & 0x300)],
+                                                               (long long)iq2s_grid[qs[0] | ((qh[ib32+0] << 8) & 0x300)]);
+                        const __m256i q2_2 = _mm256_set_epi64x((long long)iq2s_grid[qs[7] | ((qh[ib32+1] << 2) & 0x300)],
+                                                               (long long)iq2s_grid[qs[6] | ((qh[ib32+1] << 4) & 0x300)],
+                                                               (long long)iq2s_grid[qs[5] | ((qh[ib32+1] << 6) & 0x300)],
+                                                               (long long)iq2s_grid[qs[4] | ((qh[ib32+1] << 8) & 0x300)]);
+                        qs += 8;
+                        __m256i aux256 = _mm256_set1_epi32(signs[0] | ((uint32_t)signs[1] << 16));
+                        aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2);
+                        sgn[2*pair+0] = _mm256_cmpeq_epi8(aux256, mask2);
+                        aux256 = _mm256_set1_epi32(signs[2] | ((uint32_t)signs[3] << 16));
+                        aux256 = _mm256_and_si256(_mm256_shuffle_epi8(aux256, mask1), mask2);
+                        sgn[2*pair+1] = _mm256_cmpeq_epi8(aux256, mask2);
+                        signs += 4;
+                        grid[2*pair+0] = q2_1;
+                        grid[2*pair+1] = q2_2;
+                        sc_vec[2*pair+0] = _mm256_shuffle_epi8(scales16, scale_shuffle_k4(ib32+0));
+                        sc_vec[2*pair+1] = _mm256_shuffle_epi8(scales16, scale_shuffle_k4(ib32+1));
+                    }
+                    const float dw = fp16_to_fp32(b[i].d);
+                    for (size_t t = 0; t < tc; ++t) {
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
+                        const int8_t* q8 = xb.qs;
+                        __m256i sumi1 = _mm256_setzero_si256();
+                        __m256i sumi2 = _mm256_setzero_si256();
+                        for (int j = 0; j < 8; ++j) {
+                            const __m256i xv = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8s = _mm256_sub_epi8(_mm256_xor_si256(sgn[j], xv), sgn[j]);
+                            const __m256i dot = _mm256_maddubs_epi16(grid[j], q8s);
+                            if (j & 1) sumi2 = _mm256_add_epi32(sumi2, _mm256_madd_epi16(dot, sc_vec[j]));
+                            else       sumi1 = _mm256_add_epi32(sumi1, _mm256_madd_epi16(dot, sc_vec[j]));
+                        }
+                        const __m256i sum12 = _mm256_add_epi32(sumi1, sumi2);
+                        const float d = dw * xb.d;
+                        acc[t] += 0.125 * (double)d * (double)hsum256_epi32(sum12);
+                    }
+                }
+                for (size_t t = 0; t < tc; ++t) y_batch[(t0 + t) * y_stride + r] = (float)acc[t];
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // IQ1_S batch GEMM (prefill path). Decode-once grid/scale/sign per
+    // (row, superblock).
+    // Contract: per token and block,
+    //   acc += (double)d * ((double)hsum(sumi) + (double)IQ1S_DELTA *
+    //                         (double)sumi1)
+    // with d = fp32(x.d * fp32(w.d)) and the bsum delta corrections in sumi1;
+    // y = (float)acc.
+    // A/B gate: MOKSHA_NO_IQ1S_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ1_S && x_q8k_batch != nullptr && (k % QK_K) == 0 &&
+        !getenv("MOKSHA_NO_IQ1S_BATCH")) {
+        const size_t nb = k / QK_K;
+        constexpr size_t kTokChunk = 64;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq1_s*>(w_base + r * row_bytes);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                double acc[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) acc[t] = 0.0;
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint8_t* qs = b[i].qs;
+                    const uint16_t* qh = b[i].qh;
+                    __m256i grid[8];
+                    short   ls[8];
+                    int     sgn1[8];
+                    for (int p = 0; p < 4; ++p) {
+                        const int ib = 2 * p;
+                        const uint8_t* qsp = qs + 8 * p;
+                        grid[2*p+0] = _mm256_set_epi64x((long long)iq1s_grid[qsp[3] | ((qh[ib+0] >> 1) & 0x700)], (long long)iq1s_grid[qsp[2] | ((qh[ib+0] << 2) & 0x700)],
+                                                       (long long)iq1s_grid[qsp[1] | ((qh[ib+0] << 5) & 0x700)], (long long)iq1s_grid[qsp[0] | ((qh[ib+0] << 8) & 0x700)]);
+                        grid[2*p+1] = _mm256_set_epi64x((long long)iq1s_grid[qsp[7] | ((qh[ib+1] >> 1) & 0x700)], (long long)iq1s_grid[qsp[6] | ((qh[ib+1] << 2) & 0x700)],
+                                                       (long long)iq1s_grid[qsp[5] | ((qh[ib+1] << 5) & 0x700)], (long long)iq1s_grid[qsp[4] | ((qh[ib+1] << 8) & 0x700)]);
+                        ls[2*p+0] = (short)(2 * ((qh[ib+0] >> 12) & 7) + 1);
+                        ls[2*p+1] = (short)(2 * ((qh[ib+1] >> 12) & 7) + 1);
+                        sgn1[2*p+0] = (qh[ib+0] & 0x8000) ? -1 : 1;
+                        sgn1[2*p+1] = (qh[ib+1] & 0x8000) ? -1 : 1;
+                    }
+                    const float dw = fp16_to_fp32(b[i].d);
+                    for (size_t t = 0; t < tc; ++t) {
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
+                        const int8_t* q8 = xb.qs;
+                        __m256i sumi = _mm256_setzero_si256();
+                        int sumi1 = 0;
+                        for (int p = 0; p < 4; ++p) {
+                            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i dot1 = mul_add_epi8(grid[2*p+0], q8b_1);
+                            const __m256i dot2 = mul_add_epi8(grid[2*p+1], q8b_2);
+                            const __m256i pl1 = _mm256_madd_epi16(dot1, _mm256_set1_epi16(ls[2*p+0]));
+                            const __m256i pl2 = _mm256_madd_epi16(dot2, _mm256_set1_epi16(ls[2*p+1]));
+                            sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(pl1, pl2));
+                            sumi1 += (xb.bsums[2*(2*p)+0] + xb.bsums[2*(2*p)+1]) * sgn1[2*p+0] * ls[2*p+0]
+                                   + (xb.bsums[2*(2*p)+2] + xb.bsums[2*(2*p)+3]) * sgn1[2*p+1] * ls[2*p+1];
+                        }
+                        const float d = xb.d * dw;
+                        acc[t] += (double)d * ((double)hsum256_epi32(sumi) + (double)IQ1S_DELTA * (double)sumi1);
+                    }
+                }
+                for (size_t t = 0; t < tc; ++t) y_batch[(t0 + t) * y_stride + r] = (float)acc[t];
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // IQ1_M batch GEMM (prefill path). Decode-once grid/scale/delta per
+    // (row, superblock).
+    // Contract: acc += (double)d * ((double)hsum(sumi1) +
+    //                                  (double)IQ1M_DELTA * (double)hsum(sumi2))
+    // with d = fp32(x.d * fp32(scale.f16)); y = (float)acc.
+    // A/B gate: MOKSHA_NO_IQ1M_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::IQ1_M && x_q8k_batch != nullptr && (k % QK_K) == 0 &&
+        !getenv("MOKSHA_NO_IQ1M_BATCH")) {
+        const __m256i mask3 = _mm256_set1_epi16(0x7);
+        const __m256i mone16 = _mm256_set1_epi16(1);
+        const __m256i mone8 = _mm256_set1_epi8(1);
+        const __m256i mtwo8 = _mm256_set1_epi8(2);
+        const __m256i scales_shift = _mm256_set_epi64x(9, 3, 6, 0);
+        const size_t nb = k / QK_K;
+        constexpr size_t kTokChunk = 64;
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* b = reinterpret_cast<const block_iq1_m*>(w_base + r * row_bytes);
+            for (size_t t0 = 0; t0 < batch_m; t0 += kTokChunk) {
+                const size_t tc = (batch_m - t0 < kTokChunk) ? (batch_m - t0) : kTokChunk;
+                double acc[kTokChunk];
+                for (size_t t = 0; t < tc; ++t) acc[t] = 0.0;
+                for (size_t i = 0; i < nb; ++i) {
+                    const uint8_t* qs = b[i].qs;
+                    const uint8_t* qh = b[i].qh;
+                    const uint16_t* sc = (const uint16_t*)b[i].scales;
+                    iq1m_scale_t scale;
+                    scale.u16 = (uint16_t)((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+                    __m256i scales = _mm256_set1_epi64x(*(const uint64_t*)sc);
+                    scales = _mm256_srlv_epi64(scales, scales_shift);
+                    scales = _mm256_add_epi16(_mm256_slli_epi16(_mm256_and_si256(scales, mask3), 1), mone16);
+                    __m256i scales_idx1 = _mm256_set1_epi16(0x0100);
+                    __m256i scales_idx2 = _mm256_add_epi8(scales_idx1, _mm256_set1_epi8(8));
+
+                    __m256i grid[8];
+                    __m256i delta[8];
+                    __m256i sc_vec[8];
+                    for (int p = 0; p < 4; ++p) {
+                        const uint8_t* qsp = qs + 8 * p;
+                        const uint8_t* qhp = qh + 4 * p;
+                        grid[2*p+0] = _mm256_set_epi64x((long long)iq1s_grid[qsp[3] | (((uint16_t)qhp[1] << 4) & 0x700)], (long long)iq1s_grid[qsp[2] | (((uint16_t)qhp[1] << 8) & 0x700)],
+                                                       (long long)iq1s_grid[qsp[1] | (((uint16_t)qhp[0] << 4) & 0x700)], (long long)iq1s_grid[qsp[0] | (((uint16_t)qhp[0] << 8) & 0x700)]);
+                        grid[2*p+1] = _mm256_set_epi64x((long long)iq1s_grid[qsp[7] | (((uint16_t)qhp[3] << 4) & 0x700)], (long long)iq1s_grid[qsp[6] | (((uint16_t)qhp[3] << 8) & 0x700)],
+                                                       (long long)iq1s_grid[qsp[5] | (((uint16_t)qhp[2] << 4) & 0x700)], (long long)iq1s_grid[qsp[4] | (((uint16_t)qhp[2] << 8) & 0x700)]);
+                        delta[2*p+0] = _mm256_set_epi64x(qhp[1] & 0x80 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101,
+                                                       qhp[1] & 0x08 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101,
+                                                       qhp[0] & 0x80 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101,
+                                                       qhp[0] & 0x08 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101);
+                        delta[2*p+1] = _mm256_set_epi64x(qhp[3] & 0x80 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101,
+                                                       qhp[3] & 0x08 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101,
+                                                       qhp[2] & 0x80 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101,
+                                                       qhp[2] & 0x08 ? (long long)0xffffffffffffffff : (long long)0x0101010101010101);
+                        sc_vec[2*p+0] = _mm256_shuffle_epi8(scales, scales_idx1);
+                        sc_vec[2*p+1] = _mm256_shuffle_epi8(scales, scales_idx2);
+                        scales_idx1 = _mm256_add_epi8(scales_idx1, mtwo8);
+                        scales_idx2 = _mm256_add_epi8(scales_idx2, mtwo8);
+                    }
+                    const float dw = fp16_to_fp32(scale.f16);
+                    for (size_t t = 0; t < tc; ++t) {
+                        const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
+                        const int8_t* q8 = xb.qs;
+                        __m256i sumi1 = _mm256_setzero_si256();
+                        __m256i sumi2 = _mm256_setzero_si256();
+                        for (int p = 0; p < 4; ++p) {
+                            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*)q8); q8 += 32;
+                            const __m256i dot1 = mul_add_epi8(grid[2*p+0], q8b_1);
+                            const __m256i dot2 = mul_add_epi8(grid[2*p+1], q8b_2);
+                            const __m256i dot3 = _mm256_maddubs_epi16(mone8, _mm256_sign_epi8(q8b_1, delta[2*p+0]));
+                            const __m256i dot4 = _mm256_maddubs_epi16(mone8, _mm256_sign_epi8(q8b_2, delta[2*p+1]));
+                            const __m256i q1 = _mm256_madd_epi16(dot1, sc_vec[2*p+0]);
+                            const __m256i q2 = _mm256_madd_epi16(dot2, sc_vec[2*p+1]);
+                            const __m256i q3 = _mm256_madd_epi16(dot3, sc_vec[2*p+0]);
+                            const __m256i q4 = _mm256_madd_epi16(dot4, sc_vec[2*p+1]);
+                            sumi1 = _mm256_add_epi32(sumi1, _mm256_add_epi32(q1, q2));
+                            sumi2 = _mm256_add_epi32(sumi2, _mm256_add_epi32(q3, q4));
+                        }
+                        const float d = xb.d * dw;
+                        acc[t] += (double)d * ((double)hsum256_epi32(sumi1) + (double)IQ1M_DELTA * (double)hsum256_epi32(sumi2));
+                    }
+                }
+                for (size_t t = 0; t < tc; ++t) y_batch[(t0 + t) * y_stride + r] = (float)acc[t];
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
     // Q5_K batch GEMM (prefill path; attn_v/ffn_down in K-quant mixtures).
     // Structure (measured): SUPERBLOCK-OUTER / token-inner - the (row,
     // superblock) weight plane is decoded exactly once (high bits folded
