@@ -74,6 +74,33 @@ float vec_l2_norm(const float* x, uint32_t n) noexcept {
     return std::sqrt(sq);
 }
 
+// Row tile for a batched GEMM dispatch: pick the tile in {64, 32, 16} that
+// minimises waves * tile (wall-time cost in row-equivalents) across the
+// matrices dispatched together. The previous fixed rule (64 when rows >= 256,
+// else 16) left 1024-row projections at 16 tiles on a 12-thread pool = 2 waves
+// with 8/12 threads idle in the second wave. n_threads is the pool width.
+uint32_t pick_gemm_tile(const uint32_t* rows, uint32_t n_matrices,
+                         uint32_t n_threads) noexcept {
+    if (n_threads <= 1u) return 64u;
+    uint32_t best_tile = 64u;
+    uint32_t best_cost = 0xFFFFFFFFu;
+    for (uint32_t tile : {64u, 32u, 16u}) {
+        uint32_t total_tiles = 0;
+        for (uint32_t i = 0; i < n_matrices; ++i) {
+            if (rows[i] == 0) continue;
+            total_tiles += (rows[i] + tile - 1u) / tile;
+        }
+        if (total_tiles == 0) continue;
+        const uint32_t waves = (total_tiles + n_threads - 1u) / n_threads;
+        const uint32_t cost  = waves * tile;
+        if (cost < best_cost || (cost == best_cost && tile > best_tile)) {
+            best_cost = cost;
+            best_tile = tile;
+        }
+    }
+    return best_tile;
+}
+
 void sort_cands_desc(CandToken* arr, uint32_t n, uint32_t k) noexcept {
     if (k > n) k = n;
     if (k < n && k <= 128) {
@@ -1446,7 +1473,8 @@ void MokshaEngine::parallel_gemv(const TensorBinding& w, const float* x_f32,
         size_t               row_bytes;
     };
 
-    const uint32_t tile_r  = (w.rows >= 256) ? 64u : 16u;
+    const uint32_t pick_rows[1] = {w.rows};
+    const uint32_t tile_r  = pick_gemm_tile(pick_rows, 1, pool_.num_threads());
     const uint32_t n_tiles = (w.rows + tile_r - 1) / tile_r;
     GemvCtx ctx{&kernels_, &w, x_f32, x_q8k, x_q80, y_out, exact_zero_words,
                 tile_r, ggml_row_bytes(w.type, w.cols)};
@@ -1488,9 +1516,10 @@ void MokshaEngine::parallel_gemv_qkv(const TensorBinding& wq, float* yq,
         size_t               rb_q, rb_k, rb_v;
     };
 
-    const uint32_t tr_q = (wq.rows >= 256) ? 64u : 16u;
-    const uint32_t tr_k = (wk.rows >= 256) ? 64u : 16u;
-    const uint32_t tr_v = (wv.rows >= 256) ? 64u : 16u;
+    const uint32_t pick_rows[3] = {wq.rows, wk.rows, wv.rows};
+    const uint32_t tr_q = pick_gemm_tile(pick_rows, 3, pool_.num_threads());
+    const uint32_t tr_k = tr_q;
+    const uint32_t tr_v = tr_q;
     const uint32_t nt_q = (wq.rows + tr_q - 1) / tr_q;
     const uint32_t nt_k = (wk.rows + tr_k - 1) / tr_k;
     const uint32_t nt_v = (wv.rows + tr_v - 1) / tr_v;
@@ -1548,7 +1577,8 @@ void MokshaEngine::parallel_fused_gate_up(const TensorBinding& w_gate, const Ten
         size_t               rb_up;
     };
 
-    const uint32_t tile_r  = (w_up.rows >= 256) ? 64u : 16u;
+    const uint32_t pick_rows[1] = {w_up.rows};
+    const uint32_t tile_r  = pick_gemm_tile(pick_rows, 1, pool_.num_threads());
     const uint32_t n_tiles = (w_up.rows + tile_r - 1) / tile_r;
     FusedUpCtx ctx{
         &kernels_, &w_gate, &w_up, act, x_f32, x_q8k, x_q80, y_mid, tile_r,
@@ -1635,7 +1665,8 @@ void MokshaEngine::parallel_gemm(const TensorBinding& w, const float* X_f32, uin
         size_t               rb;
     };
 
-    const uint32_t tile_r  = (w.rows >= 256) ? 64u : 16u;
+    const uint32_t pick_rows[1] = {w.rows};
+    const uint32_t tile_r  = pick_gemm_tile(pick_rows, 1, pool_.num_threads());
     const uint32_t n_tiles = (w.rows + tile_r - 1) / tile_r;
     GemmCtx ctx{&kernels_, &w, X_f32, x_stride, X_q8k, X_q80, Y_out, y_stride, B,
                 zero_masks, tile_r, ggml_row_bytes(w.type, w.cols)};
@@ -1680,9 +1711,10 @@ void MokshaEngine::parallel_gemm_qkv(const TensorBinding& wq, float* Yq, uint32_
         size_t               rb_q, rb_k, rb_v;
     };
 
-    const uint32_t tr_q = (wq.rows >= 256) ? 64u : 16u;
-    const uint32_t tr_k = (wk.rows >= 256) ? 64u : 16u;
-    const uint32_t tr_v = (wv.rows >= 256) ? 64u : 16u;
+    const uint32_t pick_rows[3] = {wq.rows, wk.rows, wv.rows};
+    const uint32_t tr_q = pick_gemm_tile(pick_rows, 3, pool_.num_threads());
+    const uint32_t tr_k = tr_q;
+    const uint32_t tr_v = tr_q;
     const uint32_t nt_q = (wq.rows + tr_q - 1) / tr_q;
     const uint32_t nt_k = (wk.rows + tr_k - 1) / tr_k;
     const uint32_t nt_v = (wv.rows + tr_v - 1) / tr_v;
@@ -1792,7 +1824,8 @@ void MokshaEngine::parallel_gemm_gate_up(const TensorBinding& w_gate, const Tens
         size_t               rb_up;
     };
 
-    const uint32_t tile_r  = (w_up.rows >= 256) ? 64u : 16u;
+    const uint32_t pick_rows[1] = {w_up.rows};
+    const uint32_t tile_r  = pick_gemm_tile(pick_rows, 1, pool_.num_threads());
     const uint32_t n_tiles = (w_up.rows + tile_r - 1) / tile_r;
     GateUpGemmCtx ctx{
         &kernels_, &w_gate, &w_up, act, X_f32, x_stride, X_q8k, X_q80,

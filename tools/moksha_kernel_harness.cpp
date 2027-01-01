@@ -731,7 +731,7 @@ int main(int argc, char** argv) {
         for (const auto& g : gcases) {
             const size_t rb = moksha::ggml_row_bytes(g.type, k);
             if (rb == 0) continue;
-            for (uint32_t B : {1u, 8u, 16u, 32u}) {
+            for (uint32_t B : {1u, 8u, 16u, 32u, 64u}) {
                 std::vector<uint8_t> w((size_t)rb * n_rows);
                 {
                     std::vector<float> src(k);
@@ -769,7 +769,7 @@ int main(int argc, char** argv) {
                 // independent, so the batch kernels must be bit-exact here).
                 // B=1 routes to gemv_rows in gemm_batch_rows, so compare the
                 // BATCH branch directly: run at B=8 and check all 8 rows.
-                if (B == 8) {
+                if (B == 8 || B == 64) {
                     gemm_batch_rows(opt, g.type, w.data(), xb.data(), k,
                                     q8k_s ? xq8k.data() : nullptr, q80_s ? xq80.data() : nullptr,
                                     y.data(), n_rows, B, n_rows, k, nullptr);
@@ -785,8 +785,8 @@ int main(int argc, char** argv) {
                             d = std::max(d, (double)std::fabs((double)y[(size_t)t * n_rows + i] - (double)yv[i]));
                         dmax = std::max(dmax, d);
                     }
-                    if (dmax != 0.0) std::printf("  [WARN] B=8 batch rows != per-token gemv (max diff %g)\n", dmax);
-                    else std::printf("  [OK] B=8 batch rows bit-identical to per-token gemv\n");
+                    if (dmax != 0.0) std::printf("  [WARN] B=%u batch rows != per-token gemv (max diff %g)\n", B, dmax);
+                    else std::printf("  [OK] B=%u batch rows bit-identical to per-token gemv\n", B);
                 }
                 // interleaved timing, 6 pairs, report best-of-pairs GFLOP/s
                 const uint32_t inner = (iters >= 12) ? (iters / 6) : 2;

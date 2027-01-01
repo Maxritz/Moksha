@@ -1242,3 +1242,54 @@ Verification:
 - ctest 48/48, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29, Gate BF 4/4.
 
 llama.cpp CPU reference remaining (measured in 14.23): pp512 684.51 tok/s, pp1724 493.46 tok/s. Moksha is now 324.1 / 254.5 tok/s = 0.47x / 0.52x (was 0.43x / 0.38x at the start of this turn).
+
+### 14.30 Estrin exp polynomial + wave-balanced GEMM/GEMV tiles (2027-01-01)
+
+1. Estrin polynomial in src/core/fast_exp.h (both scalar fast_exp_poly and AVX2
+   fast_expf4): same degree-11 Taylor polynomial, evaluated with Estrin's
+   scheme instead of Horner to shorten the dependency chain. update4
+   microbenchmark: 23.0 -> 18.2 ns per call. Re-verified exhaustively over all
+   2^32 float bit patterns: "scalar mismatches=0 vec4 mismatches=0".
+
+2. Wave-balanced tile selection (pick_gemm_tile in src/vm/engine.cpp): the
+   fixed rule `(rows >= 256) ? 64 : 16` left a 1024-row projection at 16 tiles
+   on a 12-thread pool = 2 waves with 8/12 threads idle in wave 2, and a
+   3072-row projection at 48 tiles = 4 waves. pick_gemm_tile evaluates tile
+   sizes {64, 32, 16} and picks the one minimising waves*tile across the
+   matrices dispatched together. Used by parallel_gemm, parallel_gemm_qkv,
+   parallel_gemm_gate_up, parallel_gemv, parallel_gemv_qkv and
+   parallel_fused_gate_up. s1-mini on 12 threads now picks 32 for wo/down/QKV
+   (32 tiles, 3 waves, 96 row-equivalents vs 128 before) and 64 for gate_up
+   (48 tiles = 4 full waves).
+
+3. Kernel harness: PREFILL GEMM probe now also runs B=64 (the engine's
+   kPrefillChunk) and checks batch-vs-gemv parity at B=64 as well as B=8.
+   All 29 quant types report "[OK] B=8" and "[OK] B=64" (58/58, 0 WARN).
+   B=64 GFLOP/s at rows=2048 k=2048 12T: Q4_K 511.8, IQ3_S 506.6,
+   Q5_K 463.3, Q8_0 365.5, Q6_K 290.9, F32 233.3.
+
+Negative / neutral experiments (reverted, recorded so nobody repeats them):
+- Tiled V-accumulation with register-resident row accumulators
+  (madd4_tile_roto): standalone madd microbench 33.9 -> 31.2 ns/key, but in
+  the inlined tile4 loop test_prefill_tile mode=1 d=128 went 36.6 -> 40.5 ms
+  median (regression from register pressure/spills). Reverted.
+- Scalar 4x fast_expf in update4 vs fast_expf4: standalone 14.8 vs 22.9 ns,
+  but in context 43.2 vs 36.6 ms median. Kept fast_expf4.
+- kPrefillChunk = 128 (ring 256): 5-pair interleaved A/B vs chunk=64 gave
+  -2.76% at 512 tokens and +0.75% at 1724 tokens (inconsistent, not a win).
+  Kept chunk=64.
+
+Measured with the current tree (s1-mini IQ3_M, 12 threads, seed 42):
+- test_prefill_tile mode=1 d=128: ~35.4 ms (was 36.6 before Estrin; 94-96 ms
+  before fast exp; 150-162 ms before packed4).
+- 5-rep medians: 512-token prefill 349.4 tok/s (1465.45 ms), 1724-token
+  prefill 258.3 tok/s (6674.89 ms).
+- Interleaved A/B vs the pre-tile-selection build (moksha_chunk64_estrin.exe):
+  512 tok prefill paired median -10.77% (11.7, 8.4, 10.2, 11.3, 10.8);
+  1724 tok prefill paired median -7.35% (6.5, 12.1, 4.2, 10.0, 7.4); hashes
+  IDENTICAL. Decode (32 tokens after 512 prefill): 603.67 -> 539.36 ms,
+  paired median -3.39% (noisy: -2.0, 1.4, 16.8, 4.8, 3.4).
+- s1-mini hash unchanged: D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26
+  BitNet-2B, Ternary-Bonsai-2-2B, Llama-3.2-1B Q8_0 outputs unchanged.
+- ctest 48/48, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
+  Gate BF 4/4, test_pf_math PASS, pf_compare verify PASS.
