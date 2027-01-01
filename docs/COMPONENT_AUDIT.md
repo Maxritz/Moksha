@@ -1325,3 +1325,36 @@ Measured:
 - s1-mini 5-rep medians: 512 tok 1462.57 ms = 350.1 tok/s; 1724 tok
   6144.56 ms = 280.6 tok/s.
 - ctest 49/49, gateA PASS, selfcheck ALL PASS, test_iq PASS.
+
+### 14.32 8-row packed attention tile (2027-01-01)
+
+The packed4 tile shares each compressed K/V decode across 4 query rows. A
+standalone benchmark with 8 rows sharing the decode showed a clear per-attend
+win (bit-exact dot/madd checks vs two 4-row calls):
+- 4 rows: 19.4 / 17.3 ns per attend
+- 8 rows: 16.4 / 12.9 ns per attend
+
+Implementation:
+- src/kv/prefill_rows4.h: QueryScales widened to dq[8][8]; new
+  dot8_packed (two 4-lane horizontal reductions per block, same int8 dot and
+  scale order), update8 (two fast_expf4 batches), madd8_roto (decoded centroid
+  shared across 8 rows, same FMA order per element).
+- src/kv/kv_cache.cpp: row_tile = (packed && B % 8 == 0) ? 8 : 4.
+  Task count (B/row_tile)*n_heads; prefix loop uses the 8-row kernels when
+  row_tile == 8; per-row exact/tail loop generalized to rpt rows.
+
+Measured (s1-mini IQ3_M, 12T, seed 42):
+- test_prefill_tile mode=1 d=64: 21.7 -> 19.8 ms; d=128: 35.8 -> 31.8 ms
+  (-11%), PASS bitwise batch vs single row (batch 32 and 64).
+- Interleaved A/B vs pre-8-row binary (5 pairs each, HASH-IDENTICAL):
+  512-token prompt: prefill 1499.81 -> 1474.08 ms, paired median -1.56%
+    (per-pair 2.0, 1.6, 0.6, 1.3, 1.7); decode 292.75 -> 280.08 ms (-3.05%)
+  1724-token prompt: prefill 6512.37 -> 6186.86 ms, paired median -4.97%
+    (per-pair 4.6, 5.3, 3.9, 5.0, 10.7); decode 434.19 -> 410.65 ms (-5.27%)
+- 5-rep medians with the new build: 512 tok 1472.78 ms = 347.6 tok/s;
+  1724 tok 6126.63 ms = 281.4 tok/s.
+- Batched-vs-single prefill parity on real models (169/170 tokens): s1-mini,
+  Ternary-Bonsai-2-2B, BitNet-2B all cos=1.0000000 max_err=0.000e+00.
+- s1-mini hash unchanged: D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26
+- ctest 49/49, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
+  Gate BF 4/4, KV encode parity PASS, test_pf_math PASS, pf_compare verify PASS.

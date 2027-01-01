@@ -917,15 +917,19 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
 
         const char* group = std::getenv("MOKSHA_PF_GROUPED");
         const bool grouped = group && std::atoi(group) == 1;
-        if (!grouped && B % 4 == 0 && (B/4)*hp_.n_heads >= pool.num_threads()) {
-            // Default ON: packed4 preserves bitwise output (test_prefill_tile)
-            // and measured 6.7% paired-median prefill reduction on s1-mini.
-            // MOKSHA_PF_DOT4=0 or MOKSHA_NO_PF_DOT4=1 disables.
-            const char* packed = std::getenv("MOKSHA_PF_DOT4");
-            const char* no_packed = std::getenv("MOKSHA_NO_PF_DOT4");
-            const bool packed_on = !(packed && *packed == '0') &&
-                                     !(no_packed && *no_packed != '0');
-            task.packed = k_mode_ == MOKSHA_KV_ROTO4 && packed_on;
+        // Default ON: packed4 preserves bitwise output (test_prefill_tile)
+        // and measured 6.7% paired-median prefill reduction on s1-mini.
+        // MOKSHA_PF_DOT4=0 or MOKSHA_NO_PF_DOT4=1 disables.
+        const char* packed = std::getenv("MOKSHA_PF_DOT4");
+        const char* no_packed = std::getenv("MOKSHA_NO_PF_DOT4");
+        const bool packed_on = !(packed && *packed == '0') &&
+                                 !(no_packed && *no_packed != '0');
+        task.packed = k_mode_ == MOKSHA_KV_ROTO4 && packed_on;
+        // 8-row tile when packed ROTO4 and B is a multiple of 8 (8 queries
+        // share each K/V decode; measured ~1.25x faster per attend than the
+        // 4-row tile). Other cases keep the 4-row tile.
+        const uint32_t row_tile = (task.packed && (B % 8u) == 0) ? 8u : 4u;
+        if (!grouped && B % 4 == 0 && (B/row_tile)*hp_.n_heads >= pool.num_threads()) {
             auto report = []<bool Packed>() {
                 static const bool once = [] {
                     const char* trace = std::getenv("MOKSHA_TRACE");
@@ -940,16 +944,17 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
             auto tile4 = [](uint32_t tile, uint32_t, void* raw) noexcept {
                 auto& c = *static_cast<BatchHeadTask*>(raw);
                 auto& kv = *c.self;
-                const unsigned h = tile % c.n_heads, b = (tile / c.n_heads)*4;
+                const unsigned rpt = (c.packed && (c.B % 8u) == 0) ? 8u : 4u;
+                const unsigned h = tile % c.n_heads, b = (tile / c.n_heads)*rpt;
                 const unsigned kh = h / (c.n_heads / kv.hp_.n_kv_heads);
                 const unsigned pos = c.base_pos+b, d = kv.hp_.head_dim;
                 const unsigned ai = static_cast<unsigned>(kv.attn_layer_slot_[c.layer]);
                 const auto seed = make_kv_head_seed(c.layer,kh);
                 const float scale = 1.f/std::sqrt(static_cast<float>(d));
                 const bool roto = kv.k_mode_ == MOKSHA_KV_ROTO4;
-                prefill::Row rows[4];
+                prefill::Row rows[8];
                 prefill::QueryScales scales;
-                for (unsigned r=0; r<4; ++r) {
+                for (unsigned r=0; r<rpt; ++r) {
                     auto& row = rows[r];
                     row.q = c.q_heads + (size_t(b+r)*c.n_heads+h)*d;
                     if (roto) {
@@ -971,11 +976,22 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                     float score = dot_rotated_q_key(MOKSHA_KV_FP16,row.q,nullptr,key,d)*scale;
                     madd_rotated_value(MOKSHA_KV_FP16,row.update(score,d),val,d,row.exact);
                 };
-                if (roto) for (unsigned r=0; r<4; ++r)
+                if (roto) for (unsigned r=0; r<rpt; ++r)
                     for (unsigned t=0; t<kExactSinkSlots; ++t) exact(r,t);
 
                 const unsigned end = pos+1-(roto ? kExactLocalWindow : 0);
                 auto prefix = [&]<bool Roto, bool Packed=false>() noexcept {
+                    if constexpr (Packed) {
+                        if (rpt == 8u) {
+                            for (unsigned t=Roto ? kExactSinkSlots : 0; t<end; ++t) {
+                                float scores[8]{}, p[8];
+                                prefill::dot8_packed(rows,scales,kv.key_slot_ptr(c.layer,t,kh),d,scores);
+                                prefill::update8(rows,scores,scale,d,p);
+                                prefill::madd8_roto(rows,kv.val_slot_ptr(c.layer,t,kh),d,p);
+                            }
+                            return;
+                        }
+                    }
                     for (unsigned t=Roto ? kExactSinkSlots : 0; t<end; ++t) {
                         float scores[4]{}, p[4];
                         if constexpr (Packed)
@@ -989,8 +1005,8 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                 else if (roto) prefix.template operator()<true>();
                 else prefix.template operator()<false>();
 
-                // Up to three more ordinary keys per row before its own local window.
-                for (unsigned r=0; r<4; ++r) {
+                // Up to seven more ordinary keys per row before its own local window.
+                for (unsigned r=0; r<rpt; ++r) {
                     auto& row = rows[r];
                     for (unsigned t=end; t<end+r; ++t) {
                         float score = dot_rotated_q_key(kv.k_mode_,roto ? nullptr : row.q,
@@ -1007,7 +1023,7 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                     } else std::memcpy(out,row.rot,d*sizeof(float));
                 }
             };
-            pool.parallel_for_tiles((B/4)*hp_.n_heads,tile4,&task);
+            pool.parallel_for_tiles((B/row_tile)*hp_.n_heads,tile4,&task);
             return;
         }
         constexpr uint32_t max_queries = 32;
