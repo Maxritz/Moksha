@@ -275,6 +275,7 @@ endif()
 
 foreach(t
     test_gate0_tokenizer
+    test_component_perf
     test_gateA_kernels
     test_iq_kernels
     test_gateB_determinism

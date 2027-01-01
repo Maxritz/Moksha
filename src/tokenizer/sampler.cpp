@@ -41,6 +41,66 @@ void partial_sort_desc(CandToken* arr, uint32_t n, uint32_t k) noexcept {
     }
 }
 
+// "a is weaker than b": lower logit, or equal logit and HIGHER id (canonical
+// lowest-id tie break - identical ordering rule the selection sort uses).
+inline bool cand_worse(const CandToken& a, const CandToken& b) noexcept {
+    return (a.val < b.val) || (a.val == b.val && a.id > b.id);
+}
+
+// Bounded min-heap top-k selection (SHERLOCK-samp): keeps the k strongest
+// candidates in a heap whose root is the WEAKEST member of the current top-k,
+// then extracts root-first (weakest of the k first) into arr[k-1..0], which
+// leaves arr[0..k) sorted val-desc / id-asc - byte-identical ordering to
+// partial_sort_desc's selection sort, so sampling sequences are unchanged.
+// Cost: ~n compares for the scan (vs k*n for selection at k=40), which is the
+// whole sample cost at a Qwen-class 152K vocab (measured 4030us -> see
+// test_component_perf).
+void topk_heap_select(CandToken* arr, uint32_t n, uint32_t k) noexcept {
+    if (k > n) k = n;
+    if (k == 0) return;
+    if (k >= n) {
+        partial_sort_desc(arr, n, n);
+        return;
+    }
+
+    CandToken* h = arr; // heap occupies arr[0..k), extraction reuses it
+    for (uint32_t i = 0; i < k; ++i) h[i] = arr[i];
+
+    const auto sift_down = [h](uint32_t i, uint32_t m) {
+        for (;;) {
+            const uint32_t l = 2 * i + 1;
+            const uint32_t r = l + 1;
+            uint32_t       s = i; // s = weakest of the trio
+            if (l < m && cand_worse(h[l], h[s])) s = l;
+            if (r < m && cand_worse(h[r], h[s])) s = r;
+            if (s == i) break;
+            const CandToken tmp = h[i];
+            h[i]                = h[s];
+            h[s]                = tmp;
+            i                   = s;
+        }
+    };
+
+    for (uint32_t i = k / 2; i-- > 0;) sift_down(i, k);
+
+    for (uint32_t i = k; i < n; ++i) {
+        // Replace the root when the newcomer beats the weakest kept member.
+        if (cand_worse(h[0], arr[i])) {
+            h[0] = arr[i];
+            sift_down(0, k);
+        }
+    }
+
+    // Extract root-first into the tail: position k-1 gets the k-th strongest.
+    for (uint32_t j = k; j-- > 1;) {
+        const CandToken top = h[0];
+        h[0]                = h[j];
+        h[j]                = top;
+        sift_down(0, j);
+    }
+    // j==0: the last root is already the strongest; it sits at arr[0].
+}
+
 } // namespace
 
 int32_t sample_logits(const float* logits, uint32_t n_vocab, const moksha_sample_params_t& sp,
@@ -83,7 +143,7 @@ int32_t sample_logits(const float* logits, uint32_t n_vocab, const moksha_sample
 
     uint32_t active = n_vocab;
     if (sp.top_k > 0 && sp.top_k < active) {
-        partial_sort_desc(cands, active, sp.top_k);
+        topk_heap_select(cands, active, sp.top_k);
         active = sp.top_k;
     } else {
         partial_sort_desc(cands, active, active);
