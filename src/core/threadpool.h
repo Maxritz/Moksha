@@ -66,7 +66,24 @@ private:
     MOKSHA_ALIGN64 std::atomic<bool>     stop_flag_{false};
 };
 
+// Dispatch-latency histogram: bucket upper bounds in nanoseconds (the last bucket
+// is "greater than the previous bound"). Exposed so SHERLOCK and the harness can
+// report a distribution, not just the total dispatch count.
+inline constexpr uint32_t kThreadPoolLatencyBuckets = 12;
+inline constexpr uint64_t kThreadPoolLatencyBoundsNs[kThreadPoolLatencyBuckets] = {
+    1000ULL, 2000ULL, 4000ULL, 8000ULL, 16000ULL, 32000ULL,
+    64000ULL, 128000ULL, 256000ULL, 512000ULL, 1000000ULL, ~0ULL
+};
+
 void threadpool_stats(uint64_t* dispatches, uint64_t* futex_waits) noexcept;
+// Fills `out_buckets` with the dispatch-latency histogram, `*out_max_ns`
+// with the maximum observed dispatch latency and `*out_total_ns` with the sum
+// of all dispatch latencies (wall time of parallel_for_tiles).
+void threadpool_latency_histogram(uint64_t out_buckets[kThreadPoolLatencyBuckets],
+                                    uint64_t* out_max_ns,
+                                    uint64_t* out_total_ns) noexcept;
+// Resets dispatches, futex waits, histogram and max (for harness measurements).
+void threadpool_reset_stats() noexcept;
 
 } // namespace moksha
 

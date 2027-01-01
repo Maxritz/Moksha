@@ -22,7 +22,7 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [ ] Extend component harness to compare **scalar vs opt** for every component (not just gemv).
 - [ ] Add per-component harness for: attn decode, KV store/read, MoE exec, dense FFN, sampler, tokenizer, GGUF open/plan.
 - [ ] Add per-op counters in engine: bytes/calls per GEMV kind (attn_qkv/attn_out/ffn_gate/ffn_up/ffn_down/logits/router), per-layer.
-- [ ] Add threadpool dispatch/wait/futex latency histogram (not just totals).
+- [x] Add threadpool dispatch/wait/futex latency histogram (not just totals). (14.35: 12-bucket dispatch-latency histogram + max/total via threadpool_latency_histogram(); printed as SHERLOCK `tp_latency:` and as `hist_ns` in test_component_perf)
 
 ---
 
@@ -43,8 +43,8 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [ ] Harness: detect latency; report AVX2/FMA/F16C/VNNI/NEON; verify selected kernel table.
 ### 2.3 `threadpool.cpp/h` — worker pool / dispatch
 - [x] Counters: dispatches/futex waits printed in SHERLOCK.
-- [ ] Harness: dispatch latency (empty task), barrier cost, scaling 1/2/4/6/12 threads, queue contention; bytes/call overhead.
-- [ ] Metric: dispatches/token, waits/token, us/dispatch.
+- [x] Harness: dispatch latency (empty task), barrier cost, scaling 1/2/4/6/12 threads, queue contention; bytes/call overhead. (test_component_perf `[tp N T]` section: empty 1-tile dispatch, barrier(thr tiles), fixed-work scaling 1/2/4/6/12 T; queue contention and bytes/call still open)
+- [x] Metric: dispatches/token, waits/token, us/dispatch. (SHERLOCK decode prints tp_dispatches, tp_futex_waits, tp_latency mean/p50/p99/max; per-token deltas derivable; harness resets stats per run)
 ### 2.4 `arena.cpp/h` — StaticArena
 - [ ] Harness: alloc/reset/freeze cost; peak bytes; fragmentation (should be none); alignment.
 ### 2.5 `telemetry.cpp/h`
@@ -1438,3 +1438,44 @@ Measured:
 - ctest 50/50, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
   Gate BF 4/4, KV encode parity PASS, Gate RR PASS, test_pf_math PASS,
   pf_compare verify PASS.
+
+### 14.35 ThreadPool dispatch-latency histogram + harness section (2027-01-01)
+
+Added to src/core/threadpool.h/.cpp:
+- `kThreadPoolLatencyBuckets = 12` with upper bounds
+  `kThreadPoolLatencyBoundsNs = {1us, 2us, 4us, 8us, 16us, 32us, 64us,
+  128us, 256us, 512us, 1ms, >1ms}`.
+- `parallel_for_tiles` now records its wall latency (from entry to completion,
+  including the single-thread/single-tile fast path) into the histogram, plus
+  max and total latency.
+- New API `threadpool_latency_histogram(uint64_t out_buckets[12],
+  uint64_t* out_max_ns, uint64_t* out_total_ns)` and
+  `threadpool_reset_stats()`.
+- SHERLOCK decode output adds:
+  `tp_latency: mean=110.71us p50<=64.00us p99<=1000.00us max=22971.80us hist_ns=[...]`
+  (percentiles computed from the bucket upper bounds; last bucket reports max).
+
+Harness (tests/test_component_perf.cpp, section 7) measures per thread count
+1/2/4/6/12:
+- empty dispatch (1 no-op tile, calling thread only)
+- barrier cost (one dispatch of `thr` no-op tiles, full wake+sync)
+- compute-bound scaling over a fixed 48-tile workload
+
+Measured (Windows, 5600X, 12T):
+```
+[tp  1 T] empty(1 tile) 0.06 us | barrier(1 tiles) 0.06 us | work 48 tiles 4.143 ms (1.00x) | hist_ns = 4000 0 0 0 0 0 0 0 0 0 0 0
+[tp  2 T] empty(1 tile) 0.06 us | barrier(2 tiles) 0.15 us | work 48 tiles 2.198 ms (1.88x) | hist_ns = 3998 0 1 1 0 0 0 0 0 0 0 0
+[tp  4 T] empty(1 tile) 0.06 us | barrier(4 tiles) 0.31 us | work 48 tiles 1.222 ms (3.39x) | hist_ns = 3997 0 0 0 2 1 0 0 0 0 0 0
+[tp  6 T] empty(1 tile) 0.06 us | barrier(6 tiles) 0.41 us | work 48 tiles 0.780 ms (5.31x) | hist_ns = 3999 0 0 0 1 0 0 0 0 0 0 0
+[tp 12 T] empty(1 tile) 0.06 us | barrier(12 tiles) 0.71 us | work 48 tiles 0.349 ms (11.87x) | hist_ns = 3998 0 0 0 0 1 0 0 1 0 0 0
+```
+- 1 no-op tile takes the calling-thread fast path (~60 ns/dispatch).
+- Full barrier cost grows from 0.15 us (2T) to 0.71 us (12T).
+- Fixed-work scaling: 1.88x / 3.39x / 5.31x / 11.87x at 2/4/6/12
+  threads (the FMA chain is latency-bound, so 12 threads on 6 physical cores
+  reach 11.87x).
+- s1-mini decode SHERLOCK sample: tp_dispatches=2961, tp_futex_waits=4249,
+  tp_latency mean=110.71us p50<=64us p99<=1ms max=22.97ms.
+
+Verification: ctest 50/50, gateA PASS, selfcheck ALL PASS, test_iq PASS,
+s1-mini hash unchanged (D0DC4721...).

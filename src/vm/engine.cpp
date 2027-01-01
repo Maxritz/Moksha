@@ -3947,6 +3947,33 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
                                g_ephase.moe_total_ns + g_ephase.logits_ns) * 1e-6;
         uint64_t tp_dispatches = 0, tp_futex_waits = 0;
         threadpool_stats(&tp_dispatches, &tp_futex_waits);
+        uint64_t tp_lat_buckets[kThreadPoolLatencyBuckets] = {};
+        uint64_t tp_lat_max_ns = 0, tp_lat_total_ns = 0;
+        threadpool_latency_histogram(tp_lat_buckets, &tp_lat_max_ns, &tp_lat_total_ns);
+        uint64_t tp_lat_total = 0;
+        for (uint32_t bi = 0; bi < kThreadPoolLatencyBuckets; ++bi) tp_lat_total += tp_lat_buckets[bi];
+        auto tp_bucket_ns = [&](double q) -> double {
+            if (tp_lat_total == 0) return 0.0;
+            uint64_t target = static_cast<uint64_t>(q * static_cast<double>(tp_lat_total));
+            if (target == 0) target = 1;
+            uint64_t acc = 0;
+            for (uint32_t bi = 0; bi < kThreadPoolLatencyBuckets; ++bi) {
+                acc += tp_lat_buckets[bi];
+                if (acc >= target) {
+                    return (bi + 1 == kThreadPoolLatencyBuckets)
+                               ? static_cast<double>(tp_lat_max_ns)
+                               : static_cast<double>(kThreadPoolLatencyBoundsNs[bi]);
+                }
+            }
+            return static_cast<double>(tp_lat_max_ns);
+        };
+        const double tp_p50_us = tp_bucket_ns(0.50) * 1e-3;
+        const double tp_p99_us = tp_bucket_ns(0.99) * 1e-3;
+        const double tp_max_us = static_cast<double>(tp_lat_max_ns) * 1e-3;
+        const double tp_mean_us = (tp_dispatches > 0)
+                                     ? (static_cast<double>(tp_lat_total_ns) * 1e-3 /
+                                        static_cast<double>(tp_dispatches))
+                                     : 0.0;
         std::fprintf(stderr, "\n[SHERLOCK] decode steps=%llu tot=%.2fms\n"
                              "  attention : %7.2fms (%4.1f%%)\n"
                              "    qkv_proj : %7.2fms\n"
@@ -3958,7 +3985,8 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
                              "  logits    : %7.2fms (%4.1f%%) rows=%u cols=%u calls=%u bytes=%.2f MiB\n"
                              "  gemv      : calls=%u bytes=%.2f MiB (total) | attn calls=%u bytes=%.2f MiB | ffn+other calls=%u bytes=%.2f MiB\n"
                              "  norm      : %7.2fms  calls=%u (decode-path rmsnorm)\n"
-                             "  tp_dispatches=%llu tp_futex_waits=%llu\n",
+                             "  tp_dispatches=%llu tp_futex_waits=%llu\n"
+                             "  tp_latency: mean=%.2fus p50<=%.2fus p99<=%.2fus max=%.2fus hist_ns=[%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu]\n",
                      static_cast<unsigned long long>(stats_.decode_tokens), tot_ms,
                      g_ephase.attn_ns * 1e-6, g_ephase.attn_ns * 100.0 / (tot_ms * 1e6 + 1e-9),
                      g_ephase.attn_qkv_ns * 1e-6,
@@ -3975,7 +4003,20 @@ moksha_status_t MokshaEngine::decode_step(int32_t token_id, float* out_logits) n
                      (g_ephase.gemv_calls - g_ephase.attn_gemv_calls), (double)(g_ephase.gemv_bytes - g_ephase.attn_gemv_bytes) / (1024.0 * 1024.0),
                      g_ephase.norm_ns * 1e-6, g_ephase.norm_calls,
                      static_cast<unsigned long long>(tp_dispatches),
-                     static_cast<unsigned long long>(tp_futex_waits));
+                     static_cast<unsigned long long>(tp_futex_waits),
+                     tp_mean_us, tp_p50_us, tp_p99_us, tp_max_us,
+                     static_cast<unsigned long long>(tp_lat_buckets[0]),
+                     static_cast<unsigned long long>(tp_lat_buckets[1]),
+                     static_cast<unsigned long long>(tp_lat_buckets[2]),
+                     static_cast<unsigned long long>(tp_lat_buckets[3]),
+                     static_cast<unsigned long long>(tp_lat_buckets[4]),
+                     static_cast<unsigned long long>(tp_lat_buckets[5]),
+                     static_cast<unsigned long long>(tp_lat_buckets[6]),
+                     static_cast<unsigned long long>(tp_lat_buckets[7]),
+                     static_cast<unsigned long long>(tp_lat_buckets[8]),
+                     static_cast<unsigned long long>(tp_lat_buckets[9]),
+                     static_cast<unsigned long long>(tp_lat_buckets[10]),
+                     static_cast<unsigned long long>(tp_lat_buckets[11]));
     }
     // MoE internal phase breakdown (gated by MOKSHA_TRACE=1)
     {

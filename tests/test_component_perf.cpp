@@ -28,6 +28,7 @@
 #include "tests/synthetic_gguf.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -478,6 +479,61 @@ int main() {
         ::WSACleanup();
 #endif
         moksha_close(sctx);
+    }
+
+    // ------------------------------------------------------------------
+    // 7. ThreadPool: empty-task dispatch latency, barrier cost, scaling
+    //    across 1/2/4/6/12 threads, and the dispatch-latency histogram.
+    // ------------------------------------------------------------------
+    {
+        static std::atomic<uint64_t> g_sink{0};
+        auto noop = [](uint32_t, uint32_t, void*) noexcept {};
+        // Fixed total workload across all threads: 48 tiles x 100k FMA iters.
+        auto work = [](uint32_t, uint32_t, void*) noexcept {
+            float a = 1.0f, b = 1.000001f;
+            for (int i = 0; i < 100000; ++i) { a = a * b + 0.0000001f; }
+            if (a == 1234.5f) g_sink.fetch_add(1);
+        };
+        constexpr uint32_t kWorkTiles = 48;
+        double t1_work_ms = 0.0;
+        for (uint32_t thr : {1u, 2u, 4u, 6u, 12u}) {
+            moksha::ThreadPool pool;
+            CHECK(pool.init(thr), "threadpool init");
+
+            // Empty single-tile dispatch (calling thread only: trivial early path).
+            moksha::threadpool_reset_stats();
+            constexpr int kEmptyIters = 2000;
+            const auto e0 = Clock::now();
+            for (int i = 0; i < kEmptyIters; ++i) pool.parallel_for_tiles(1u, noop, nullptr);
+            const double empty_us = ms_since(e0) * 1000.0 / kEmptyIters;
+
+            // Barrier cost: one dispatch with `thr` no-op tiles (full wake + sync).
+            constexpr int kBarIters = 2000;
+            const auto b0 = Clock::now();
+            for (int i = 0; i < kBarIters; ++i) pool.parallel_for_tiles(thr, noop, nullptr);
+            const double barrier_us = ms_since(b0) * 1000.0 / kBarIters;
+
+            uint64_t buckets[moksha::kThreadPoolLatencyBuckets] = {};
+            uint64_t max_ns = 0, total_ns = 0, ndisp = 0, nfutex = 0;
+            moksha::threadpool_latency_histogram(buckets, &max_ns, &total_ns);
+            moksha::threadpool_stats(&ndisp, &nfutex);
+            CHECK(ndisp == (uint64_t)(kEmptyIters + kBarIters), "threadpool dispatch counter");
+
+            // Compute-bound scaling over a fixed total workload.
+            constexpr int kWorkIters = 5;
+            const auto w0 = Clock::now();
+            for (int i = 0; i < kWorkIters; ++i) pool.parallel_for_tiles(kWorkTiles, work, nullptr);
+            const double wms = ms_since(w0) / kWorkIters;
+            if (thr == 1) t1_work_ms = wms;
+            std::printf("  [tp %2u T] empty(1 tile) %.2f us | barrier(%u tiles) %.2f us | work %u tiles %.3f ms (%.2fx) | hist_ns =",
+                        thr, empty_us, thr, barrier_us, kWorkTiles, wms, t1_work_ms / wms);
+            for (uint32_t b = 0; b < moksha::kThreadPoolLatencyBuckets; ++b) {
+                std::printf(" %llu", (unsigned long long)buckets[b]);
+            }
+            std::printf("\n");
+            pool.shutdown();
+        }
+        (void)g_sink.load();
     }
 
     (void)std::remove(gguf_s.c_str());

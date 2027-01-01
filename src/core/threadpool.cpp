@@ -21,8 +21,24 @@
 
 static std::atomic<uint64_t> g_tp_dispatches{0};
 static std::atomic<uint64_t> g_tp_futex_waits{0};
+static std::atomic<uint64_t> g_tp_lat_buckets[moksha::kThreadPoolLatencyBuckets] = {};
+static std::atomic<uint64_t> g_tp_lat_max_ns{0};
+static std::atomic<uint64_t> g_tp_lat_total_ns{0};
 
 namespace moksha {
+
+namespace {
+inline void record_dispatch_latency(uint64_t ns) noexcept {
+    uint32_t b = 0;
+    while (b + 1 < kThreadPoolLatencyBuckets && ns > kThreadPoolLatencyBoundsNs[b]) ++b;
+    g_tp_lat_buckets[b].fetch_add(1, std::memory_order_relaxed);
+    g_tp_lat_total_ns.fetch_add(ns, std::memory_order_relaxed);
+    uint64_t cur = g_tp_lat_max_ns.load(std::memory_order_relaxed);
+    while (ns > cur &&
+           !g_tp_lat_max_ns.compare_exchange_weak(cur, ns, std::memory_order_relaxed)) {
+    }
+}
+} // namespace
 
 bool ThreadPool::init(uint32_t num_threads, const int32_t* cpu_affinity_ids) noexcept {
     shutdown();
@@ -181,10 +197,12 @@ void ThreadPool::worker_loop(uint32_t thread_idx) noexcept {
 void ThreadPool::parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* ctx) noexcept {
     if (total_tiles == 0) return;
     g_tp_dispatches.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t t0 = pal::monotonic_ns();
     if (num_threads_ <= 1 || total_tiles == 1) {
         for (uint32_t t = 0; t < total_tiles; ++t) {
             fn(t, 0, ctx);
         }
+        record_dispatch_latency(pal::monotonic_ns() - t0);
         return;
     }
 
@@ -208,7 +226,10 @@ void ThreadPool::parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* c
 
     // Spin-then-futex wait for remaining workers (zero syscalls in hot active window)
     for (int spin = 0; spin < 2048; ++spin) {
-        if (active_workers_.load(std::memory_order_acquire) == 0) return;
+        if (active_workers_.load(std::memory_order_acquire) == 0) {
+            record_dispatch_latency(pal::monotonic_ns() - t0);
+            return;
+        }
         MOKSHA_CPU_PAUSE();
     }
     master_waiting_.store(1, std::memory_order_seq_cst);
@@ -218,12 +239,35 @@ void ThreadPool::parallel_for_tiles(uint32_t total_tiles, TileTaskFn fn, void* c
         pal::futex_wait(reinterpret_cast<volatile uint32_t*>(&active_workers_), rem);
     }
     master_waiting_.store(0, std::memory_order_relaxed);
+    record_dispatch_latency(pal::monotonic_ns() - t0);
 }
 
 
 void threadpool_stats(uint64_t* dispatches, uint64_t* futex_waits) noexcept {
     if (dispatches) *dispatches = g_tp_dispatches.load(std::memory_order_relaxed);
     if (futex_waits) *futex_waits = g_tp_futex_waits.load(std::memory_order_relaxed);
+}
+
+void threadpool_latency_histogram(uint64_t out_buckets[kThreadPoolLatencyBuckets],
+                                   uint64_t* out_max_ns,
+                                   uint64_t* out_total_ns) noexcept {
+    if (out_buckets) {
+        for (uint32_t i = 0; i < kThreadPoolLatencyBuckets; ++i) {
+            out_buckets[i] = g_tp_lat_buckets[i].load(std::memory_order_relaxed);
+        }
+    }
+    if (out_max_ns) *out_max_ns = g_tp_lat_max_ns.load(std::memory_order_relaxed);
+    if (out_total_ns) *out_total_ns = g_tp_lat_total_ns.load(std::memory_order_relaxed);
+}
+
+void threadpool_reset_stats() noexcept {
+    g_tp_dispatches.store(0, std::memory_order_relaxed);
+    g_tp_futex_waits.store(0, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < kThreadPoolLatencyBuckets; ++i) {
+        g_tp_lat_buckets[i].store(0, std::memory_order_relaxed);
+    }
+    g_tp_lat_max_ns.store(0, std::memory_order_relaxed);
+    g_tp_lat_total_ns.store(0, std::memory_order_relaxed);
 }
 
 } // namespace moksha
