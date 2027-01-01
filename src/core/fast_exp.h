@@ -45,20 +45,21 @@ inline constexpr int64_t  kFastExpMidpoint = 1LL << 28;
 inline constexpr int64_t  kFastExpMargin = 1024;
 
 inline double fast_exp_poly(double r) noexcept {
-    // exp(r) on |r| <= ln2/2, Horner, degree 11.
-    double p = 1.0 / 39916800.0;   // 1/11!
-    p = p * r + 1.0 / 3628800.0;   // 1/10!
-    p = p * r + 1.0 / 362880.0;    // 1/9!
-    p = p * r + 1.0 / 40320.0;     // 1/8!
-    p = p * r + 1.0 / 5040.0;      // 1/7!
-    p = p * r + 1.0 / 720.0;       // 1/6!
-    p = p * r + 1.0 / 120.0;       // 1/5!
-    p = p * r + 1.0 / 24.0;        // 1/4!
-    p = p * r + 1.0 / 6.0;         // 1/3!
-    p = p * r + 0.5;                // 1/2!
-    p = p * r + 1.0;                // 1/1!
-    p = p * r + 1.0;                // 1/0!
-    return p;
+    // exp(r) on |r| <= ln2/2, degree-11 Taylor evaluated with Estrin's scheme
+    // to shorten the dependency chain (Horner is 12 serial FMAs; Estrin is ~4
+    // FMA latencies with the same arithmetic).
+    const double r2 = r * r;
+    const double r4 = r2 * r2;
+    const double t0 = 1.0 + r * 1.0;                     // 1/0! + 1/1! r
+    const double t1 = 0.5 + r * (1.0 / 6.0);             // 1/2! + 1/3! r
+    const double t2 = (1.0 / 24.0) + r * (1.0 / 120.0);  // 1/4! + 1/5! r
+    const double t3 = (1.0 / 720.0) + r * (1.0 / 5040.0);          // 1/6! + 1/7! r
+    const double t4 = (1.0 / 40320.0) + r * (1.0 / 362880.0);      // 1/8! + 1/9! r
+    const double t5 = (1.0 / 3628800.0) + r * (1.0 / 39916800.0);  // 1/10! + 1/11! r
+    const double w0 = t0 + t1 * r2;
+    const double w1 = t2 + t3 * r2;
+    const double w2 = t4 + t5 * r2;
+    return w0 + (w1 + w2 * r4) * r4;
 }
 
 inline double fast_exp_scale(int n) noexcept {
@@ -110,18 +111,20 @@ inline void fast_expf4(const float* in, float* out) noexcept {
     __m256d r = _mm256_fnmadd_pd(n, ln2hi, xd);
     r = _mm256_fnmadd_pd(n, ln2lo, r);
 
-    __m256d p = _mm256_set1_pd(1.0 / 39916800.0);
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 3628800.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 362880.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 40320.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 5040.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 720.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 120.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 24.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0 / 6.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(0.5));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0));
-    p = _mm256_fmadd_pd(p, r, _mm256_set1_pd(1.0));
+    // exp(r) on |r| <= ln2/2, degree-11 Taylor via Estrin's scheme (short
+    // dependency chain; same polynomial as detail::fast_exp_poly).
+    const __m256d r2 = _mm256_mul_pd(r, r);
+    const __m256d r4 = _mm256_mul_pd(r2, r2);
+    const __m256d t0 = _mm256_add_pd(_mm256_set1_pd(1.0), _mm256_mul_pd(r, _mm256_set1_pd(1.0)));
+    const __m256d t1 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 6.0), _mm256_set1_pd(0.5));
+    const __m256d t2 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 120.0), _mm256_set1_pd(1.0 / 24.0));
+    const __m256d t3 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 5040.0), _mm256_set1_pd(1.0 / 720.0));
+    const __m256d t4 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 362880.0), _mm256_set1_pd(1.0 / 40320.0));
+    const __m256d t5 = _mm256_fmadd_pd(r, _mm256_set1_pd(1.0 / 39916800.0), _mm256_set1_pd(1.0 / 3628800.0));
+    const __m256d w0 = _mm256_fmadd_pd(t1, r2, t0);
+    const __m256d w1 = _mm256_fmadd_pd(t3, r2, t2);
+    const __m256d w2 = _mm256_fmadd_pd(t5, r2, t4);
+    const __m256d p  = _mm256_fmadd_pd(_mm256_fmadd_pd(w2, r4, w1), r4, w0);
 
     // Build 2^n in double lanes: shift the biased exponent into bits 52..62.
     // n was already rounded to an integer, so the int32/int64 conversions are exact.
