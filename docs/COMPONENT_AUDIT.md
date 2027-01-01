@@ -1293,3 +1293,35 @@ Measured with the current tree (s1-mini IQ3_M, 12 threads, seed 42):
   BitNet-2B, Ternary-Bonsai-2-2B, Llama-3.2-1B Q8_0 outputs unchanged.
 - ctest 48/48, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
   Gate BF 4/4, test_pf_math PASS, pf_compare verify PASS.
+
+### 14.31 Vectorized Lloyd-4 quantization in KV encode (ROTO4/SEAL4/TURBO4) (2027-01-01)
+
+Microbenchmark of store_kv components (1 layer, 8 kv heads, d=128):
+- turbo_rotate: 68 ns/call
+- encode ROTO4: 369 ns/call  <- bottleneck
+- encode FP16: 8.7 ns/call
+- store_kv total: 7797 ns/token-layer
+
+`encode_rotated_kv` quantized each 32-value block with 16 iterations of
+scalar `quant_lloyd4` (4 dependent comparisons + indexed threshold loads),
+32 times per block. Added `quant_lloyd4_block32_avx2` in
+src/kv/turbo_roto_kv.cpp:
+- Compute the index as the count of thresholds <= z (the same value the
+  scalar binary search finds) for 4 x 8 floats in parallel with AVX2 compares.
+- Pack the 32 indices into 16 nibble bytes with
+  `_mm_packus_epi32` + `_mm_packus_epi16` + `_mm_slli_epi16(hi,4)` + `_mm_or_si128`.
+- Used in the ROTO4/SEAL4 and TURBO4 encode paths when the CPU has AVX2.
+  The scalar loop remains as the fallback and for other modes.
+
+Measured:
+- encode ROTO4: 369 -> 181 ns/call (2.0x); store_kv: 7797 -> 5122 ns/token-
+  layer (-34%); engine kv_store phase at 1724 tokens: 429.8 -> 274.5 ms (-36%).
+- New test tests/test_kv_encode_parity.cpp (ctest): AVX2 encode_rotated_kv vs
+  scalar reference over 4000 random vectors + all 15 threshold values at every
+  7th position (both signs) + zeros/-0.0/denormals/huge/alternating: 0
+  mismatches for ROTO4 and TURBO4; ROTO4 decode cosine 0.9963.
+- s1-mini 24-tok prompt512 hash unchanged (D0DC4721...); Ternary-Bonsai-2B,
+  BitNet-2B and Llama-3.2-1B Q8_0 outputs unchanged.
+- s1-mini 5-rep medians: 512 tok 1462.57 ms = 350.1 tok/s; 1724 tok
+  6144.56 ms = 280.6 tok/s.
+- ctest 49/49, gateA PASS, selfcheck ALL PASS, test_iq PASS.

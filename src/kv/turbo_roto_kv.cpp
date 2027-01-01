@@ -39,6 +39,47 @@ MOKSHA_FORCE_INLINE uint8_t quant_lloyd4(float z) noexcept {
     return idx;
 }
 
+#if defined(__x86_64__) || defined(_M_X64)
+// Vectorized 32-value Lloyd-4 quantization + nibble packing (BitNet attention
+// KV store). Returns exactly the same 16 nibble bytes as 16 iterations of
+// quant_lloyd4 on rb[j] and rb[j+16]:
+//   - For each float, idx is the count of kThresh4 values <= z, which is
+//     exactly what the scalar binary search computes (same result for
+//     -0.0f; NaN compares false in both, giving 0).
+//   - Packing packs indices 0..15 into low nibbles and 16..31 into high
+//     nibbles via packus_epi32 -> packus_epi16 -> or.
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((target("avx2,fma,f16c")))
+#endif
+inline void quant_lloyd4_block32_avx2(const float* rb, float inv_s,
+                                                      uint8_t* nibbles) noexcept {
+    const __m256 vs = _mm256_set1_ps(inv_s);
+    const __m256 z0 = _mm256_mul_ps(_mm256_loadu_ps(rb + 0), vs);
+    const __m256 z1 = _mm256_mul_ps(_mm256_loadu_ps(rb + 8), vs);
+    const __m256 z2 = _mm256_mul_ps(_mm256_loadu_ps(rb + 16), vs);
+    const __m256 z3 = _mm256_mul_ps(_mm256_loadu_ps(rb + 24), vs);
+    __m256i c0 = _mm256_setzero_si256();
+    __m256i c1 = _mm256_setzero_si256();
+    __m256i c2 = _mm256_setzero_si256();
+    __m256i c3 = _mm256_setzero_si256();
+    for (int i = 0; i < 15; ++i) {
+        const __m256 th = _mm256_set1_ps(kThresh4[i]);
+        c0 = _mm256_sub_epi32(c0, _mm256_castps_si256(_mm256_cmp_ps(z0, th, _CMP_GE_OQ)));
+        c1 = _mm256_sub_epi32(c1, _mm256_castps_si256(_mm256_cmp_ps(z1, th, _CMP_GE_OQ)));
+        c2 = _mm256_sub_epi32(c2, _mm256_castps_si256(_mm256_cmp_ps(z2, th, _CMP_GE_OQ)));
+        c3 = _mm256_sub_epi32(c3, _mm256_castps_si256(_mm256_cmp_ps(z3, th, _CMP_GE_OQ)));
+    }
+    const __m128i q0 = _mm_packus_epi32(_mm256_castsi256_si128(c0), _mm256_extracti128_si256(c0, 1));
+    const __m128i q1 = _mm_packus_epi32(_mm256_castsi256_si128(c1), _mm256_extracti128_si256(c1, 1));
+    const __m128i q2 = _mm_packus_epi32(_mm256_castsi256_si128(c2), _mm256_extracti128_si256(c2, 1));
+    const __m128i q3 = _mm_packus_epi32(_mm256_castsi256_si128(c3), _mm256_extracti128_si256(c3, 1));
+    const __m128i lo16 = _mm_packus_epi16(q0, q1);
+    const __m128i hi16 = _mm_packus_epi16(q2, q3);
+    const __m128i packed = _mm_or_si128(lo16, _mm_slli_epi16(hi16, 4));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(nibbles), packed);
+}
+#endif
+
 MOKSHA_FORCE_INLINE void pack_32x3bits(const uint8_t idx[32], uint8_t out[12]) noexcept {
     // Pack 8 indices (24 bits = 3 bytes) x 4 groups = 12 bytes
     for (int g = 0; g < 4; ++g) {
@@ -766,6 +807,12 @@ float dot_rotated_q_key_seal(const float* q_rot_f32, const block_q8_0* q_rot_q8,
 
 void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_dim,
                        void* dst, bool is_key_for_qjl) noexcept {
+    static const bool kHasAvx2 =
+#if defined(__x86_64__) || defined(_M_X64)
+        detect_cpu_features().has_avx2;
+#else
+        false;
+#endif
     if (mode == MOKSHA_KV_FP16 || (head_dim % 32 != 0)) {
         auto* out = static_cast<uint16_t*>(dst);
         // F16C path (SHERLOCK attn: kv_store was 13.5us per token-layer,
@@ -798,6 +845,12 @@ void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_
         for (uint32_t b = 0; b < head_dim / 32; ++b) {
             const float* rb = r_vec + b * 32;
             uint8_t* nb_out = nibbles + b * 16;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (kHasAvx2) {
+                quant_lloyd4_block32_avx2(rb, inv_s, nb_out);
+                continue;
+            }
+#endif
             for (int j = 0; j < 16; ++j) {
                 const uint8_t i0 = quant_lloyd4(rb[j] * inv_s);
                 const uint8_t i1 = quant_lloyd4(rb[j + 16] * inv_s);
@@ -818,6 +871,12 @@ void encode_rotated_kv(moksha_kv_mode_t mode, const float* r_vec, uint32_t head_
             out[b].sigma_fp16 = fp32_to_fp16(sigma);
             const float r_sig = fp16_to_fp32(out[b].sigma_fp16);
             const float inv_s = (r_sig > 1e-12f) ? (1.0f / r_sig) : 0.0f;
+#if defined(__x86_64__) || defined(_M_X64)
+            if (kHasAvx2) {
+                quant_lloyd4_block32_avx2(rb, inv_s, out[b].nibbles);
+                continue;
+            }
+#endif
             for (int j = 0; j < 16; ++j) {
                 const uint8_t i0 = quant_lloyd4(rb[j] * inv_s);
                 const uint8_t i1 = quant_lloyd4(rb[j + 16] * inv_s);

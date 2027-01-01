@@ -322,6 +322,7 @@ foreach(t
     test_gateAO_vulkan_struct_constants
     test_gate_bitnet
     test_fast_exp
+    test_kv_encode_parity
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
