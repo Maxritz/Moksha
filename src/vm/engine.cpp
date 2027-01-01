@@ -1947,6 +1947,17 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             }
         }
         const float* x_gdn = prepare_act_for_weights(h_norm_, hp_.d_model, any_had, false, need_q8k, need_q80);
+        // Prepared input matching a binding's own Hadamard fold flag. When the
+        // flag matches x_gdn's, reuse it; otherwise transform h_norm_ with the
+        // flag the weight was folded with. Note: prepare_act_for_weights writes
+        // had_buf_ only when hadamard_fwd is true, and x_gdn == had_buf_ only
+        // when any_had is true -- so preparing a mismatching weight never
+        // clobbers x_gdn before it is consumed.
+        auto input_for = [&](const TensorBinding& tb) -> const float* {
+            if (tb.hadamard_fwd == any_had) return x_gdn;
+            return prepare_act_for_weights(h_norm_, hp_.d_model, tb.hadamard_fwd, false,
+                                            ggml_uses_q8_K(tb.type), ggml_uses_q8_0(tb.type));
+        };
 
         const float* z_ptr = nullptr;
         if (gdn_row>=0) {
@@ -1969,13 +1980,23 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
                 std::memcpy(z_gate_buf_, gdn_conv_buf_ + g_qdim + g_kdim + g_vdim, g_zdim * sizeof(float));
                 z_ptr = z_gate_buf_;
             } else if (lb.attn_gate.ptr) {
-                parallel_gemv(lb.attn_gate, x_gdn, act_q8k_, act_q80_, z_gate_buf_);
+                parallel_gemv(lb.attn_gate, input_for(lb.attn_gate), act_q8k_, act_q80_, z_gate_buf_);
                 z_ptr = z_gate_buf_;
             }
         } else {
-            parallel_gemv_qkv(lb.wq, q_buf_, lb.wk, k_buf_, lb.wv, v_buf_, x_gdn, act_q8k_, act_q80_);
+            if (lb.wq.hadamard_fwd == lb.wk.hadamard_fwd &&
+                lb.wq.hadamard_fwd == lb.wv.hadamard_fwd) {
+                parallel_gemv_qkv(lb.wq, q_buf_, lb.wk, k_buf_, lb.wv, v_buf_, x_gdn, act_q8k_, act_q80_);
+            } else {
+                // Mixed Hadamard fold flags across q/k/v: prepare each band with its
+                // own flag (converters fold all three together, but a partial fold must
+                // not silently read the wrong input basis).
+                parallel_gemv(lb.wq, input_for(lb.wq), act_q8k_, act_q80_, q_buf_);
+                parallel_gemv(lb.wk, input_for(lb.wk), act_q8k_, act_q80_, k_buf_);
+                parallel_gemv(lb.wv, input_for(lb.wv), act_q8k_, act_q80_, v_buf_);
+            }
             if (lb.attn_gate.ptr) {
-                parallel_gemv(lb.attn_gate, x_gdn, act_q8k_, act_q80_, z_gate_buf_);
+                parallel_gemv(lb.attn_gate, input_for(lb.attn_gate), act_q8k_, act_q80_, z_gate_buf_);
                 z_ptr = z_gate_buf_;
             }
         }
@@ -1992,19 +2013,28 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             std::memcpy(k_buf_, gdn_conv_buf_ + g_qdim, g_kdim * sizeof(float));
             std::memcpy(v_buf_, gdn_conv_buf_ + g_qdim + g_kdim, g_vdim * sizeof(float));
         }
+        if (trace::enabled()) {
+            trace::tensor_here("gdn_q", lb.layer_idx, q_buf_, g_qdim);
+            trace::tensor_here("gdn_k", lb.layer_idx, k_buf_, g_kdim);
+            trace::tensor_here("gdn_v", lb.layer_idx, v_buf_, g_vdim);
+            trace::tensor_here("gdn_z", lb.layer_idx, z_ptr ? z_ptr : z_gate_buf_, g_zdim);
+        }
 
         const uint32_t ssm_heads = (hp_.ssm_dt_rank > 0) ? g_nv : hp_.n_kv_heads;
         float alpha_h[256];
         float beta_h[256];
         const float* alpha_ptr = nullptr;
         const float* beta_ptr  = nullptr;
+        const float* x_al      = nullptr;
 
         if (lb.ssm_alpha.ptr && ssm_heads <= 256) {
-            const float* x_al = (lb.ssm_alpha.hadamard_fwd == any_had)
-                                    ? x_gdn
-                                    : prepare_act_for_weights(h_norm_, hp_.d_model, lb.ssm_alpha.hadamard_fwd, false,
-                                                              ggml_uses_q8_K(lb.ssm_alpha.type),
-                                                              ggml_uses_q8_0(lb.ssm_alpha.type));
+            // Alpha's input: reuse x_gdn when the flag matches, else prepare the
+            // exact transform this weight was folded with (may write had_buf_).
+            x_al = (lb.ssm_alpha.hadamard_fwd == any_had)
+                       ? x_gdn
+                       : prepare_act_for_weights(h_norm_, hp_.d_model, lb.ssm_alpha.hadamard_fwd, false,
+                                                  ggml_uses_q8_K(lb.ssm_alpha.type),
+                                                  ggml_uses_q8_0(lb.ssm_alpha.type));
             kernels_.gemv_rows(lb.ssm_alpha.type, lb.ssm_alpha.ptr, x_al, act_q8k_, act_q80_,
                                alpha_h, ssm_heads, hp_.d_model, 0ULL, false);
             for (uint32_t sh = 0; sh < ssm_heads; ++sh) {
@@ -2021,11 +2051,20 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             alpha_ptr = alpha_h;
         }
         if (lb.ssm_beta.ptr && ssm_heads <= 256) {
-            const float* x_bt = (lb.ssm_beta.hadamard_fwd == (lb.ssm_alpha.ptr ? lb.ssm_alpha.hadamard_fwd : any_had))
-                                    ? (lb.ssm_alpha.ptr && lb.ssm_alpha.hadamard_fwd != any_had ? had_buf_ : x_gdn)
-                                    : prepare_act_for_weights(h_norm_, hp_.d_model, lb.ssm_beta.hadamard_fwd, false,
-                                                              ggml_uses_q8_K(lb.ssm_beta.type),
-                                                              ggml_uses_q8_0(lb.ssm_beta.type));
+            // Beta reuses alpha's prepared input only when both weights share the
+            // same Hadamard fold flag. The old code looked at had_buf_ whenever
+            // alpha.hadamard_fwd != any_had, but had_buf_ holds x_gdn (the rotated
+            // block input), not alpha's unrotated h_norm_: on Ternary-Bonsai
+            // (alpha/beta unfolded, attn_qkv/gate folded) beta was computed from
+            // the rotated input -> wrong beta -> wrong GDN state. Use x_al directly.
+            const float* x_bt =
+                (lb.ssm_alpha.ptr && lb.ssm_beta.hadamard_fwd == lb.ssm_alpha.hadamard_fwd)
+                    ? x_al
+                    : ((!lb.ssm_alpha.ptr && lb.ssm_beta.hadamard_fwd == any_had)
+                           ? x_gdn
+                           : prepare_act_for_weights(h_norm_, hp_.d_model, lb.ssm_beta.hadamard_fwd,
+                                                      false, ggml_uses_q8_K(lb.ssm_beta.type),
+                                                      ggml_uses_q8_0(lb.ssm_beta.type)));
             kernels_.gemv_rows(lb.ssm_beta.type, lb.ssm_beta.ptr, x_bt, act_q8k_, act_q80_,
                                beta_h, ssm_heads, hp_.d_model, 0ULL, false);
             for (uint32_t sh = 0; sh < ssm_heads; ++sh) {
@@ -2042,6 +2081,10 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
         kv_.gdn_step_and_query(lb.layer_idx, q_buf_, k_buf_, v_buf_,
                                alpha_ptr, beta_ptr, 0.92f, z_ptr, lb.ssm_norm_f32,
                                use_q_l2, attn_out_, &pool_);
+        if (trace::enabled()) {
+            trace::tensor_here("gdn_core_out", lb.layer_idx, attn_out_, g_zdim);
+            trace::tensor_here("gdn_alpha", lb.layer_idx, alpha_ptr ? alpha_ptr : beta_ptr, ssm_heads);
+        }
         if(gdn_row>=0) {
             std::memcpy(out_proj,attn_out_,g_zdim*sizeof(float));
             return true;
@@ -2057,7 +2100,24 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
 
         PHASE_BEGIN(attn_qkv_ns);
         float* q_proj_dst = lb.wq_has_interleaved_gate ? qg_buf_ : q_buf_;
-        parallel_gemv_qkv(lb.wq, q_proj_dst, lb.wk, k_buf_, lb.wv, v_buf_, x_qkv, act_q8k_, act_q80_);
+        if (lb.wk.hadamard_fwd == lb.wq.hadamard_fwd &&
+            lb.wv.hadamard_fwd == lb.wq.hadamard_fwd) {
+            parallel_gemv_qkv(lb.wq, q_proj_dst, lb.wk, k_buf_, lb.wv, v_buf_, x_qkv, act_q8k_, act_q80_);
+        } else {
+            // Mixed Hadamard fold flags across q/k/v (converters normally fold all
+            // three together): give each band the input basis its weight was folded
+            // with. Prepare immediately before each GEMV so the shared act buffers
+            // belong to the call that consumes them.
+            parallel_gemv(lb.wq, x_qkv, act_q8k_, act_q80_, q_proj_dst);
+            parallel_gemv(lb.wk,
+                           prepare_act_for_weights(h_norm_, hp_.d_model, lb.wk.hadamard_fwd, false,
+                                                    need_q8k, need_q80),
+                           act_q8k_, act_q80_, k_buf_);
+            parallel_gemv(lb.wv,
+                           prepare_act_for_weights(h_norm_, hp_.d_model, lb.wv.hadamard_fwd, false,
+                                                    need_q8k, need_q80),
+                           act_q8k_, act_q80_, v_buf_);
+        }
         PHASE_END(attn_qkv_ns);
 
         if (lb.q_bias_f32) {
@@ -3223,7 +3283,11 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
         // --------------------------------------------------------------------
         // 1. Batched Attention Block across all B tokens
         // --------------------------------------------------------------------
-        if (!lb.is_mla && !lb.is_gdn && !lb.has_mamba2) {
+        // Batched attention requires a single input basis for q/k/v; with mixed
+        // Hadamard fold flags the per-token path prepares each band separately.
+        const bool uniform_qkv_had = (lb.wq.hadamard_fwd == lb.wk.hadamard_fwd) &&
+                                       (lb.wq.hadamard_fwd == lb.wv.hadamard_fwd);
+        if (!lb.is_mla && !lb.is_gdn && !lb.has_mamba2 && uniform_qkv_had) {
             const bool need_qkv_q8k = ggml_uses_q8_K(lb.wq.type) || ggml_uses_q8_K(lb.wk.type) || ggml_uses_q8_K(lb.wv.type);
             const bool need_qkv_q80 = ggml_uses_q8_0(lb.wq.type) || ggml_uses_q8_0(lb.wk.type) || ggml_uses_q8_0(lb.wv.type);
             const uint32_t q8k_s    = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;

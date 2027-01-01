@@ -907,6 +907,76 @@ emitted garbage text; after, Qwen3.5-9B greedy output is exactly llama.cpp's
 capital of Italy is Rome. The capital of Spain is Madrid. The capital of
 Portugal is Lisbon. The capital of Greece is Athens. The capital of Turkey
 is Ankara.") and Ternary-Bonsai-2-27B says "The capital of France is Paris."
-Ternary-Bonsai-2-2B is coherent but still diverges from llama.cpp after a
-few tokens (row-0 top1 differs; residual median ~0.9 logits vs ~0.1 for
-9B) - noted as remaining ternary/Hadamard accuracy question.
+Ternary-Bonsai-2-2B residual divergence was later root-caused and fixed
+in 14.21 (GDN beta used the rotated input basis).
+
+### 14.21 Ternary-Bonsai vs llama.cpp root-caused + fixed: GDN beta input basis (2027-01-01)
+
+Follow-up to 14.20. Ternary-Bonsai-2-2B still diverged from
+llama.cpp logits after the R3 merge (row-0 top1 differed, top-100
+residual median ~0.9 logits vs ~0.1 for Qwen3.5-9B).
+
+Isolation method: synthetic qwen35 models from the Gate E writer,
+patched so llama.cpp could load them (rope.dimension_sections, merges,
+token_type, 2-D ssm_conv1d) and compared one tensor class at a time
+with llama.cpp's C API (`llama_dump` linked against llama.dll).
+Results (cos vs llama.cpp logits):
+- plain F32 / PTQ1_0 (no Hadamard): 0.99997 / 0.99988  (engine OK)
+- Hadamard folded on FFN or ssm_out or attn_output or whole layer 1:
+  0.99997 (OK)
+- Hadamard folded on GDN attn_qkv or attn_gate: cos 0.07 / -0.17
+  (BROKEN)
+- Hadamard folded on both attn_qkv + attn_gate: cos 0.71 (BROKEN)
+
+Per-tensor trace (MOKSHA_TRACE_LAYER vs llama.cpp cb_eval) on the
+both-folded model showed:
+- attn_norm_out, conv_output (q/k/v after conv+SiLU), z-gate and
+  alpha (= exp(gate)) all matched llama.cpp BIT-EXACTLY.
+- gdn_core_out (after gdn_step_and_query) diverged.
+
+Root cause in src/vm/engine.cpp GDN branch: beta's input pointer was
+    const float* x_bt = (ssm_beta.hadamard_fwd == (ssm_alpha.ptr ?
+                             ssm_alpha.hadamard_fwd : any_had))
+        ? (ssm_alpha.ptr && ssm_alpha.hadamard_fwd != any_had ? had_buf_ : x_gdn)
+        : prepare_act_for_weights(...);
+When alpha and beta are both unfolded (Ternary-Bonsai: weight_names has
+attn_qkv/attn_gate/ssm_out/ffn_*/attn_qkv_gate/attn_q/k/v/output, NOT
+ssm_alpha/ssm_beta) while ssm_in is folded (any_had=true), the condition
+chose `had_buf_`, which at that moment contains x_gdn (the Hadamard-
+rotated input), not alpha's unrotated h_norm_. So beta was computed
+from the rotated input with unrotated ssm_beta weights -> wrong beta ->
+wrong GDN state.
+Also the attn_gate GEMV always reused x_gdn without checking
+attn_gate.hadamard_fwd (only mattered for mixed folds).
+
+Fix:
+- beta now reuses `x_al` (the pointer actually used for alpha) when
+  alpha exists and the two fold flags agree; otherwise it re-prepares
+  h_norm_ with its own flag.
+- a local `input_for(tb)` lambda reuses x_gdn when tb.hadamard_fwd ==
+  any_had, else prepares h_norm_ with that tensor's flag; used for
+  attn_gate and for q/k/v in the split-GDN branch.
+- full-attention path: q/k/v share x_qkv when all three fold flags
+  agree; with mixed flags each band is prepared with its own flag
+  (converters normally fold together, this is a robustness fix).
+  The batched prefill path falls back to the per-token path when the
+  flags differ.
+- Added trace hooks gdn_q/gdn_k/gdn_v/gdn_z/gdn_core_out/gdn_alpha
+  (no-op unless MOKSHA_TRACE_LAYER is set).
+
+Verified on Windows:
+- Synthetic had_f32 cos 0.7114 -> 0.99996810; had_ptq 0.7445 ->
+  0.99984601 (top1 match), equal to the non-Hadamard pairs. Per-tensor
+  folds (attn_qkv only, attn_gate only, ssm_out, ffn, attn_q/k/v/output,
+  whole layer 1) all match llama.cpp at cos 0.99997 after the fix.
+- Ternary-Bonsai-2-2B 512-token window vs llama.cpp: top1 match
+  127/255 -> 226/255 (Qwen3.5-9B: 236/255), top1-in-top5 190/255 ->
+  255/255, top-100 residual median 4.18 -> 0.56 (9B: 0.45).
+- Ternary-Bonsai-2-2B greedy 24 tokens now identical to llama.cpp:
+  "The capital of France is Paris. The capital of Germany is Berlin.
+  The capital of Italy is Rome. The capital of Spain is Madrid. The
+  capital of Belgium is Brussels. The capital of Luxembourg is
+  Luxembourg City. The capital of Austria is Vienna."
+- Qwen3.5-9B greedy still identical to llama.cpp.
+- ctest 46/46, gateA PASS, selfcheck ALL PASS, test_iq PASS,
+  test_pf_math PASS, test_prefill_tile PASS bitwise.
