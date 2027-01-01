@@ -178,7 +178,8 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [x] `E:\Qwen2-1.5B-Instruct.IQ1_M.gguf` 5.5 tok/s 4T (IQ1_M end-to-end).
 - [x] `E:\Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` 2.9 tok/s 6T (MoE).
 - [ ] All supported models benchmarked (prefill+decode, same prompt/settings) and recorded.
-- [ ] Unsupported-arch models: phi3/mistral3/bitnet/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
+- [ ] Unsupported-arch models: phi3/mistral3/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
+- [x] bitnet architecture supported (BitNet b1.58-2B-4T TQ2_0 loads and generates; see 14.22, Gate BN).
 
 ## 15. External engine references (loom / hrx-system)
 Reference: `C:\Users\rr\Desktop\sources\hrx-system` (ROCm/HRX "Loom": compiler + runtime + `loom-serve`), verified working on this box:
@@ -1182,6 +1183,11 @@ Kernel probe (rows=256 k=4096, 12T, B=32 GFLOP/s):
 - PQ1_0   34.9 (B=1 31.8)
 - Q2_0    38.2 (B=1 17.5)
 - PQ2_0   37.7 (B=1 17.8)
+
+Real-model check: E:\tinyllama-15M-stories-Q3_K_M.gguf (IQ4_NL 24, Q5_0 10,
+Q5_1 2, Q4_K 6) greedy 24 tokens matches llama.cpp exactly ("Once upon a time,
+there was a little girl named Lily. She loved to play outside in the sunshine.
+One day,").
 
 ### 14.28 Prefill chunk 32 -> 64 (kPrefillChunk) (2027-01-01)
 
