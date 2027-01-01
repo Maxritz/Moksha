@@ -1030,3 +1030,49 @@ Verification on Windows (5600X, 12T):
   sub-norm gains change logits (not ignored).
 - Full suite: ctest 47/47 passed, gateA PASS, selfcheck ALL PASS, test_iq PASS;
   s1-mini hash unchanged (D0DC4721...).
+
+### 14.23 llama.cpp CPU reference (512/1724) + TQ2_0/TQ1_0 batch GEMM (2027-01-01)
+
+llama.cpp CPU-only reference on s1-mini-IQ3_M (llama-bench build 06a0bf671,
+-ngl 0, 12 threads, r=5):
+- pp512  = 684.51 +/- 20.39 tok/s
+- pp1724 = 493.46 +/- 20.56 tok/s
+
+Moksha default (all R3 switches on) on the SAME prefix lengths (512 and 1724
+tokens via mk_prefix, 5 reps, --threads 12 --no-spec, single runs):
+- 512  tok: median 1895 ms = 270.2 tok/s (all: 247.7, 260.3, 270.2, 270.3,
+  271.0)
+- 1724 tok: median 10160.4 ms = 169.7 tok/s (all: 168.0, 169.4, 169.7,
+  170.7, 171.1)
+
+So Moksha is 0.39x llama.cpp at 512 and 0.34x at 1724 on s1-mini; the gap
+is still the batched GEMM architecture (llama.cpp ubatch 512 vs Moksha
+kPrefillChunk 32).
+
+TQ2_0 batch GEMM branch in avx2_gemm_batch_rows (src/kernels/x86_avx2_vnni/
+gemv_vnni.cpp): was a per-token fallthrough to the LUT GEMV. Decode-once:
+per (row, superblock) extract the 8 two-bit planes once, then per token
+maddubs/madd across all planes into ONE vector and a single horizontal sum
+(exact integer sum => bit-identical to the GEMV), then subtract the bsum
+pairs. A/B gate MOKSHA_NO_TQ2K_BATCH=1 disables.
+- Kernel probe (rows=256 k=4096): B=1 53.6 GF, B=8 108.3 GF, B=16 107.3 GF,
+  B=32 107.4 GF; B=8 batch-vs-gemv [OK] bit-identical.
+- BitNet-b1.58-2B-4T (1725-tok prefill): ffn_gemm 24835 -> 12700 ms,
+  qkv_gemm 4674 -> 2466 ms, prefill 40.3 -> 64.1 tok/s. Paired 3 reps:
+  median prefill ms 42773.7 -> 27742.5, paired reduction 35.4%
+  (37.1, 34.5, 35.4), generation hash IDENTICAL
+  (ED387409...396A9).
+
+TQ1_0 batch GEMM branch in the same function: decode the 256 base-3 trits
+once per (row, superblock) with the GEMV's exact unpack; per token one
+hsum and sum(x) from bsums. MOKSHA_NO_TQ1K_BATCH=1 disables.
+- Kernel probe: B=1 16.4 GF, B=8 73.8 GF, B=16 88.1 GF, B=32 96.3 GF; B=8
+  batch-vs-gemv [OK] bit-identical.
+
+Kernel harness batch-parity probe extended to TQ2_0, TQ1_0, PTQ1_0, Q4_0,
+F16, BF16. Pre-existing WARNs (not from these changes, recorded for the next
+pass): Q8_0 batch vs gemv max diff 3.05e-05, BF16 wide max diff 9.16e-05
+(FP rounding order differences; all other types are bit-identical).
+
+Verification: ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS,
+Gate BN 29/29.

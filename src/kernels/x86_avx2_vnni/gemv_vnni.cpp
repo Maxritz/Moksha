@@ -1957,6 +1957,162 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     }
 
     // ------------------------------------------------------------------------
+    // TQ2_0 batch GEMM (prefill path; BitNet b1.58 / TQ2_0 models). Was a
+    // per-token fallthrough to the LUT GEMV (gemv_lut_pshufb.cpp TQ2_0).
+    // Decode-once structure: per (row, superblock) extract the 8 two-bit
+    // weight planes (chunk*4+shift) ONCE, then per token only maddubs/madd and
+    // the bsum pair correction. Bit-exactness contract vs the GEMV:
+    //   per token per superblock, isum = sum_{idx=0..7} (int_dot(wu[idx], x)
+    //   - xb.bsums[2*idx] - xb.bsums[2*idx+1]); d = dw * xb.d formed first;
+    //   total += d * (float)isum, accumulated over superblocks in order.
+    // A/B gate: MOKSHA_NO_TQ2K_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::TQ2_0 && x_q8k_batch != nullptr &&
+        !getenv("MOKSHA_NO_TQ2K_BATCH")) {
+        const size_t nb      = k / 256;
+        const __m256i mask2  = _mm256_set1_epi8(0x03);
+        const __m256i ones16 = _mm256_set1_epi16(1);
+
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* wb = reinterpret_cast<const block_tq2_0*>(w_base + r * row_bytes);
+            for (size_t t = 0; t < batch_m; ++t) {
+                y_batch[t * y_stride + r] = 0.0f;
+            }
+
+            for (size_t sb = 0; sb < nb; ++sb) {
+                const float dw = fp16_to_fp32(wb[sb].d);
+                // Decode the 8 two-bit planes of this superblock once.
+                __m256i wu[8];
+                for (int chunk = 0; chunk < 2; ++chunk) {
+                    const __m256i qp = _mm256_loadu_si256(
+                        reinterpret_cast<const __m256i*>(wb[sb].qs + chunk * 32));
+                    for (int shift = 0; shift < 4; ++shift) {
+                        wu[chunk * 4 + shift] =
+                            _mm256_and_si256(_mm256_srli_epi16(qp, 2 * shift), mask2);
+                    }
+                }
+
+                for (size_t t = 0; t < batch_m; ++t) {
+                    if (sb < 64 && zero_masks && ((zero_masks[t] >> sb) & 1ULL)) continue;
+                    const block_q8_K& xb = x_q8k_batch[t * q8k_stride + sb];
+                    // Integer sums are exact, so accumulate all 8 planes in one
+                    // vector and horizontal-sum ONCE (the GEMV sums each plane
+                    // then adds - same integer value).
+                    __m256i acc = _mm256_setzero_si256();
+                    int32_t bsum = 0;
+                    for (int idx = 0; idx < 8; ++idx) {
+                        const int sb0 = 2 * idx;
+                        const __m256i xv = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(xb.qs + sb0 * 16));
+                        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
+                            _mm256_maddubs_epi16(wu[idx], xv), ones16));
+                        bsum += xb.bsums[sb0] + xb.bsums[sb0 + 1];
+                    }
+                    const int32_t isum = hsum256_epi32(acc) - bsum;
+                    const float d = dw * xb.d;
+                    y_batch[t * y_stride + r] += d * static_cast<float>(isum);
+                }
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
+    // TQ1_0 batch GEMM (prefill path; BitNet b1.58 TQ1_0 models). Was a per-token
+    // fallthrough to the LUT GEMV (gemv_lut_pshufb.cpp TQ1_0). Decode-once: per
+    // (row, superblock) unpack the 256 base-3 trits ONCE into unsigned 0..2 bytes,
+    // then per token only maddubs/madd and the sum(x) correction. Bit-exactness
+    // contract vs the GEMV: isum = hsum(madd(maddubs(u, x), ones16)) - sum(x);
+    // total += (dw * dx) * float(isum); total accumulated over superblocks in order.
+    // A/B gate: MOKSHA_NO_TQ1K_BATCH=1 disables THIS branch.
+    // ------------------------------------------------------------------------
+    if (w_type == GgmlType::TQ1_0 && x_q8k_batch != nullptr &&
+        !getenv("MOKSHA_NO_TQ1K_BATCH")) {
+        static constexpr uint16_t kPow3[5] = {1, 3, 9, 27, 81};
+        static const uint8_t (*lut)[256] = []() -> const uint8_t (*)[256] {
+            static uint8_t tbl[5][256];
+            for (int n = 0; n < 5; ++n) {
+                int p = 1;
+                for (int j = 0; j < n; ++j) p *= 3;
+                for (int v = 0; v < 256; ++v) {
+                    const uint8_t q = static_cast<uint8_t>(v * p);
+                    tbl[n][v] = static_cast<uint8_t>((static_cast<uint16_t>(q) * 3u) >> 8);
+                }
+            }
+            return tbl;
+        }();
+        const size_t nb      = k / 256;
+        const __m256i ones16 = _mm256_set1_epi16(1);
+        const __m128i m_byte = _mm_set1_epi16(0x00FF);
+        const __m128i mul3   = _mm_set1_epi16(3);
+        alignas(32) uint8_t u_trits[256];
+
+        for (size_t r = 0; r < n_rows; ++r) {
+            const auto* wb = reinterpret_cast<const block_tq1_0*>(w_base + r * row_bytes);
+            for (size_t t = 0; t < batch_m; ++t) {
+                y_batch[t * y_stride + r] = 0.0f;
+            }
+            for (size_t sb = 0; sb < nb; ++sb) {
+                const float dw = fp16_to_fp32(wb[sb].d);
+                {
+                    const __m128i q0 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[sb].qs + 0)));
+                    const __m128i q1 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[sb].qs + 8)));
+                    const __m128i q2 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[sb].qs + 16)));
+                    const __m128i q3 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[sb].qs + 24)));
+                    const __m128i q4 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[sb].qs + 32)));
+                    const __m128i q5 = _mm_cvtepu8_epi16(
+                        _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[sb].qs + 40)));
+                    for (int n = 0; n < 5; ++n) {
+                        const __m128i p = _mm_set1_epi16(static_cast<short>(kPow3[n]));
+                        const auto mag = [&](const __m128i q) MOKSHA_TARGET_AVX2 {
+                            return _mm_srli_epi16(
+                                _mm_mullo_epi16(
+                                    _mm_and_si128(_mm_mullo_epi16(q, p), m_byte), mul3), 8);
+                        };
+                        _mm_store_si128(reinterpret_cast<__m128i*>(u_trits + n * 32 + 0),
+                                         _mm_packus_epi16(mag(q0), mag(q1)));
+                        _mm_store_si128(reinterpret_cast<__m128i*>(u_trits + n * 32 + 16),
+                                         _mm_packus_epi16(mag(q2), mag(q3)));
+                        _mm_store_si128(reinterpret_cast<__m128i*>(u_trits + 160 + n * 16),
+                                         _mm_packus_epi16(mag(q4), mag(q5)));
+                    }
+                    for (int n = 0; n < 4; ++n) {
+                        u_trits[240 + n * 4 + 0] = lut[n][wb[sb].qh[0]];
+                        u_trits[240 + n * 4 + 1] = lut[n][wb[sb].qh[1]];
+                        u_trits[240 + n * 4 + 2] = lut[n][wb[sb].qh[2]];
+                        u_trits[240 + n * 4 + 3] = lut[n][wb[sb].qh[3]];
+                    }
+                }
+
+                for (size_t t = 0; t < batch_m; ++t) {
+                    if (sb < 64 && zero_masks && ((zero_masks[t] >> sb) & 1ULL)) continue;
+                    const block_q8_K& xb = x_q8k_batch[t * q8k_stride + sb];
+                    __m256i acc = _mm256_setzero_si256();
+                    for (int c = 0; c < 8; ++c) {
+                        const __m256i u = _mm256_load_si256(
+                            reinterpret_cast<const __m256i*>(u_trits + c * 32));
+                        const __m256i x = _mm256_loadu_si256(
+                            reinterpret_cast<const __m256i*>(xb.qs + c * 32));
+                        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(
+                            _mm256_maddubs_epi16(u, x), ones16));
+                    }
+                    // sum(x) over the 256 values == sum of the 16 int16 bsums.
+                    int32_t xsum = 0;
+                    for (int j = 0; j < 16; ++j) xsum += xb.bsums[j];
+                    const int32_t isum = hsum256_epi32(acc) - xsum;
+                    y_batch[t * y_stride + r] += (dw * xb.d) * static_cast<float>(isum);
+                }
+            }
+        }
+        return;
+    }
+
+    // ------------------------------------------------------------------------
     // IQ3_S batch GEMM (prefill path). The GEMV IQ3_S kernel above spends
     // most of its work on ROW data: 9-bit grid-index assembly + 512-entry
     // iq3s_grid gather + sign expansion. In the batch path that work is
