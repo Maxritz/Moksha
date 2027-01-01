@@ -1114,3 +1114,29 @@ IQ1_M top-1 token matches llama.cpp (cos 0.9987, low-bit rounding differences).
 
 Verification: ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS,
 Gate BN 29/29, s1-mini hash unchanged (D0DC4721...).
+
+### 14.25 Batch-vs-GEMV parity closed for Q8_0 and BF16 (2027-01-01)
+
+Extending the harness batch-parity probe to 20 quant types surfaced two
+pre-existing non-bit-identical batch kernels:
+- Q8_0 batch (4x4 microkernel): used mul-then-add per block
+  `y0 = (dw*dx)*dot; y += y0` while the 4-row GEMV accumulates with a fused
+  multiply-add `tot4 = fmadd(dw4*dx, dot4, tot4)`. Difference: 3.05e-05.
+  Fix: convert the 4x4 dot matrix, transpose to token-major, and accumulate
+  with `_mm_fmadd_ps(scale, dot, y)` in ascending block order (same fused
+  operation as the GEMV). Tail token rows now also use the same fused path.
+- BF16 batch wide path: used one 8-wide accumulator over 16-float steps while
+  the BF16 GEMV uses TWO accumulators (acc0/acc1 over 16-float steps, added
+  before the horizontal sum). Difference: 9.16e-05. Fix: mirror the two-
+  accumulator order in the batch wide path for BF16.
+
+Results:
+- moksha-kernel-harness: 20/20 types now report
+  "[OK] B=8 batch rows bit-identical to per-token gemv" (0 WARNs; previously
+  Q8_0 and BF16 warned).
+- Engine-level batched-vs-single prefill parity:
+  Llama-3.2-1B Q8_0 27 tokens cos=1.0000000 max_err=0;
+  BitNet-2B TQ2_0 114 tokens cos=1.0000000 max_err=0.
+- Llama-3.2-1B Q8_0 greedy 24 tokens matches llama.cpp exactly ("The capital of
+  France is Paris. The Eiffel Tower is located in Paris. ...").
+- ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS.
