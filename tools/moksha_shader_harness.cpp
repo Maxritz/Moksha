@@ -424,7 +424,12 @@ int main(int argc, char** argv) {
     const bool do_verify = (std::strcmp(mode, "verify") == 0 || std::strcmp(mode, "all") == 0);
     const bool do_bench  = (std::strcmp(mode, "bench")  == 0 || std::strcmp(mode, "all") == 0);
 
-    std::printf("moksha-shader-harness (HARNESS_SPEC S7) -- impl=baseline (kMokshaSpirvUmaGemm)\n\n");
+    std::printf("moksha-shader-harness (HARNESS_SPEC S7) -- impl=%s\n\n",
+                (argc > 3 && std::strcmp(argv[3], "tiled") == 0) ? "tiled" : "baseline");
+    // impl selection: argv[3] == "tiled" runs the tiled candidate
+    // (kMokshaSpirvGemmTiled, 1 inv = 4 W-rows x 1 token) instead of the
+    // baseline kMokshaSpirvUmaGemm, for the A/B the audit backlog asked for.
+    const bool use_tiled = (argc > 3 && std::strcmp(argv[3], "tiled") == 0);
     if (!do_verify && !do_bench) { std::printf("usage: %s [verify|bench|all] [case|all]\n", argv[0]); return 3; }
 
     // ---- loader + instance + compute-only device (S7 probe/init) -------------
@@ -581,7 +586,10 @@ int main(int argc, char** argv) {
 
         // ---- pipeline (S7 buffer/upload) -----------------------------------
         VkShaderModuleCreateInfo smci{VKST_SHADER_MODULE_CREATE_INFO, nullptr, 0,
-                                      sizeof(moksha::kMokshaSpirvUmaGemm), moksha::kMokshaSpirvUmaGemm};
+                                      use_tiled ? sizeof(moksha::kMokshaSpirvGemmTiled)
+                                                : sizeof(moksha::kMokshaSpirvUmaGemm),
+                                      use_tiled ? moksha::kMokshaSpirvGemmTiled
+                                                : moksha::kMokshaSpirvUmaGemm};
         VkShaderModule sm = nullptr;
         const bool create_sm = true; // bisect switch: SM create ON (null module
                                      // in CreateComputePipelines also faults --

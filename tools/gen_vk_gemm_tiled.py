@@ -30,7 +30,11 @@ class Asm:
         n = 1
         for o in operands:
             if isinstance(o, bytes):
-                pad = (-len(o)) % 4
+                # SPIR-V literal strings are NUL-terminated and padded to a
+                # 4-byte multiple. "GLSL.std.450" is exactly 12 bytes, so a
+                # pure pad-to-multiple appends no NUL and the validator reads
+                # into the next word ('GLSL.std.4506' -> invalid import).
+                pad = ((-len(o) - 1) % 4) + 1
                 b = o + b'\0' * pad
                 for j in range(0, len(b), 4):
                     self.w.append(struct.unpack('<I', b[j:j+4])[0]); n += 1
@@ -74,7 +78,9 @@ set_g   = a.id()   # ext import GLSL.std.450
 
 # ---- header + capabilities -------------------------------------------------
 a.op(17, 1)                       # OpCapability Shader
-a.op(3, 14, 0, 1)                 # OpMemoryModel Logical GLSL450
+# Layout: ExtInstImport comes after capabilities and BEFORE OpMemoryModel.
+a.op(11, set_g, b'GLSL.std.450')  # OpExtInstImport
+a.op(14, 0, 1)                     # OpMemoryModel Logical GLSL450 (opcode 14; 3 is OpSource)
 # OpEntryPoint GLCompute %fn "main" %var_gid
 a.op(15, 5, fn_main, b'main', var_gid)
 # OpExecutionMode %fn LocalSize 64 1 1
@@ -110,9 +116,9 @@ a.op(59, p_sb_st, var_w, 12)              # OpVariable StorageBuffer
 a.op(59, p_sb_st, var_x, 12)
 a.op(59, p_sb_st, var_y, 12)
 a.op(30, t_pc, t_uint, t_uint, t_uint)    # push const struct
-a.op(32, p_pc_st, 8, t_pc)                # ptr PushConstant (SC=8)
-a.op(32, p_pc_u, 8, t_uint)
-a.op(59, p_pc_st, var_pc, 8)
+a.op(32, p_pc_st, 9, t_pc)                # ptr PushConstant struct (SC=9, not 8=Generic)
+a.op(32, p_pc_u, 9, t_uint)
+a.op(59, p_pc_st, var_pc, 9)
 a.op(20, t_bool)                          # OpTypeBool
 a.op(32, p_in_u, 1, t_uint)
 a.op(43, t_uint, c_u0, 0)
@@ -121,7 +127,7 @@ a.op(43, t_uint, c_u2, 2)
 a.op(43, t_uint, c_u3, 3)
 a.op(43, t_uint, c_u4, 4)
 a.op(43, t_float, c_f0, 0x00000000)
-a.op(11, set_g, b'GLSL.std.450')          # OpExtInstImport
+# (OpExtInstImport moved to import section above)
 
 # ---- function ---------------------------------------------------------------
 a.op(54, t_void, fn_main, 0, t_fn)        # OpFunction None
@@ -144,8 +150,11 @@ mb     = a.id(); a.op(134, t_uint, mb, m_val, c_u4)       # mb = M / 4
 glsl   = a.id()  # placeholder, replaced below (we need the import id first)
 # (fix: use set_g for ext insts)
 mb = mb  # keep
-# UMax is GLSL.std.450 instruction 40; UMin is 39.
-mb_max = a.id(); a.op(12, t_uint, mb_max, set_g, 40, mb, c_u1)  # mb = max(M/4,1)
+# GLSL.std.450 instruction numbers verified against the SDK assembler
+# (spirv-as symbolic -> spirv-dis raw): UMax = 41, UMin = 38. The set starts
+# at 1 = Round, so the naive 40/39 guess is off by one and spirv-val rejects
+# FMax-vs-uint (the old comment even said "FMax").
+mb_max = a.id(); a.op(12, t_uint, mb_max, set_g, 41, mb, c_u1)  # mb = max(M/4,1)
 mb = mb_max
 tok   = a.id(); a.op(134, t_uint, tok, gid, mb)           # tok = gid / mb
 rb    = a.id(); a.op(137, t_uint, rb, gid, mb)            # rb  = gid % mb
@@ -165,7 +174,7 @@ mm1    = a.id(); a.op(128, t_uint, mm1, m_val, c_u1)      # M-1
 row_c  = []; base_w = []
 for r in range(4):
     rr   = a.id(); a.op(128, t_uint, rr, row0, [c_u0, c_u1, c_u2, c_u3][r])
-    rc   = a.id(); a.op(12, t_uint, rc, set_g, 39, rr, mm1)  # UMin(rr, M-1)
+    rc   = a.id(); a.op(12, t_uint, rc, set_g, 38, rr, mm1)  # UMin(rr, M-1) = GLSL 38
     bw   = a.id(); a.op(132, t_uint, bw, rc, k_val)
     row_c.append(rc); base_w.append(bw)
 
@@ -176,11 +185,13 @@ phi_k = a.id()
 L_body = a.id(); L_cont = a.id(); L_exit = a.id()
 # placeholders for body ids needed in phi incoming:
 k_next = a.id(); accs = [a.id() for _ in range(4)]; acc_next = [a.id() for _ in range(4)]
-a.op(245, t_uint, phi_k, c_u0, L_then, k_next, L_body)    # OpPhi k
+# phi back-edge block is L_cont (the block that branches to L_head),
+# NOT L_body - spirv-val: incoming block must be a predecessor of L_head.
+a.op(245, t_uint, phi_k, c_u0, L_then, k_next, L_cont)    # OpPhi k
 phi_acc = []
 for i in range(4):
     pid = a.id()
-    a.op(245, t_float, pid, c_f0, L_then, acc_next[i], L_body)
+    a.op(245, t_float, pid, c_f0, L_then, acc_next[i], L_cont)
     phi_acc.append(pid)
 k_lt = a.id(); a.op(176, t_bool, k_lt, phi_k, k_val)
 a.op(246, L_exit, L_cont, 0)                              # OpLoopMerge

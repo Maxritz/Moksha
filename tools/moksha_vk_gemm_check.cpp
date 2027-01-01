@@ -204,6 +204,7 @@ struct VkBufferCopy { uint64_t srcOffset, dstOffset, size; };
 
 // Real SPIR-V module Moksha dispatches (uint32 word array).
 #include "../src/kernels/vulkan/vk_spirv_gemm.h"
+#include "../src/kernels/vulkan/vk_spirv_gemm_tiled.h"
 
 // CPU anchor: gateA-verified F32 GEMV.
 #include "include/moksha.h"
@@ -520,10 +521,19 @@ int main(int argc, char** argv) {
     }
 
     // ---- 4. Pipeline from the real SPIR-V module ------------------------------
+    // argv[6] == "tiled" runs the tiled candidate (kMokshaSpirvGemmTiled,
+    // 1 invocation = 4 W-rows x 1 token) instead of the baseline
+    // kMokshaSpirvUmaGemm - the A/B the audit backlog asked for.
+    const bool  use_tiled = (argc > 6 && std::strcmp(argv[6], "tiled") == 0);
+    const char* impl_name = use_tiled ? "tiled" : "baseline";
     VkShaderModuleCreateInfo smci{VKST_SHADER_MODULE_CREATE_INFO, nullptr, 0,
-                                  sizeof(moksha::kMokshaSpirvUmaGemm), moksha::kMokshaSpirvUmaGemm};
+                                  use_tiled ? sizeof(moksha::kMokshaSpirvGemmTiled)
+                                            : sizeof(moksha::kMokshaSpirvUmaGemm),
+                                  use_tiled ? moksha::kMokshaSpirvGemmTiled
+                                            : moksha::kMokshaSpirvUmaGemm};
     VkShaderModule sm = nullptr;
     if (vk.CreateShaderModule(vk.dev, &smci, nullptr, &sm) != 0) { std::printf("[FAIL] CreateShaderModule\n"); return 1; }
+    std::printf("impl: %s\n", impl_name);
 
     VkDescriptorSetLayoutBinding bindings[3]{};
     for (uint32_t b = 0; b < 3; ++b) {
@@ -598,8 +608,13 @@ int main(int argc, char** argv) {
     std::printf("[stage] upload done (%s)\n", use_rebar ? "none needed" : "staging copied");
 
     // ---- 6. Dispatch helper: one GEMM + readback ------------------------------
-    const uint32_t total = M * N;
-    const uint32_t groups = (total + 63u) / 64u;
+    // baseline: 1 output per invocation, LocalSize 64 -> ceil(M*N/64) groups.
+    // tiled   : 1 invocation = 4 W-rows x 1 token -> N * ceil(M/4) invocations.
+    const uint32_t total  = M * N;
+    const uint32_t groups_base = (total + 63u) / 64u;
+    const uint32_t mb          = (M + 3u) / 4u;
+    const uint32_t groups_tiled = ((N * mb) + 63u) / 64u;
+    const uint32_t groups = use_tiled ? groups_tiled : groups_base;
     const uint32_t pc[3] = {M, N, K};
     auto run_gpu = [&]() -> bool {
         VkCommandBufferBeginInfo bi{VKST_COMMAND_BUFFER_BEGIN, nullptr, 0x1u, nullptr};

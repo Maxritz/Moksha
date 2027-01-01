@@ -771,3 +771,43 @@ FP16 store (1023-1067 ns/tok vs 197) - the FWHT encode dominates;
 attn read side is parity (53-63 ns). If KV store ever shows up in
 a prefill profile, the lever is vectorizing the FWHT encode, not
 the store loop.
+
+### 14.19 tiled SPIR-V: spirv-val failure root-caused and FIXED; A/B measured (2027-01-01)
+
+Backlog item closed (spirv-val + A/B). The generator's clean-room
+assembler had FIVE bugs that made the module invalid - none of them
+visible without a validator, all caught by spirv-val one at a time:
+
+1. Literal strings were pad-to-multiple without NUL termination.
+   "GLSL.std.450" is exactly 12 B, so zero padding was appended and
+   the import read as 'GLSL.std.4506'.
+2. OpMemoryModel emitted as opcode 3 (OpSource) instead of 14.
+3. PushConstant pointer storage class emitted as 8 (= Generic;
+   requires GenericPointer capability) instead of 9.
+4. GLSL.std.450 UMax/UMin emitted as 40/39 - off by one (set starts
+   at 1 = Round). Verified correct numbers 41/38 by assembling a
+   symbolic probe with spirv-as and reading the raw words back.
+5. OpPhi back-edge block was L_body; the predecessor of L_head is
+   L_cont. Plus OpExtInstImport must sit in the import section
+   (before OpMemoryModel), not among types.
+
+Result: 701-word module, spirv-val --target-env vulkan1.1 CLEAN.
+Header regenerated; both Vulkan harnesses got an impl switch:
+moksha-vk-gemm-check M N K iters mode tiled|baseline, and
+moksha-shader-harness verify|bench case tiled|baseline.
+
+A/B on RX 6700 XT (2048x512x4096, 20 iters, ReBAR, interleaved
+runs, compute family 1):
+- tiled   : 689 / 719 ms  (12.5 / 11.9 GFLOP/s) - verify rel 2.85e-06 PASS
+- baseline: 624 / 694 ms  (13.8 / 12.4 GFLOP/s)
+- verdict: tiled (1 inv = 4 W-rows x 1 token) is NOT faster - within
+  noise, possibly slightly slower. The X-traffic/4 hypothesis does
+  not pay on this shape because the shader is scalar-load bound, not
+  bandwidth bound (consistent with audit 14.4: 40 CUs idle,
+  latency-bound). Candidate NOT adopted; header kept for the record.
+  The next candidate, if ever wanted, needs vectorized loads
+  (float4) + an LDS-shared X tile - that is a rewrite, not a tweak.
+
+Note: moksha-vk-gemm-check exits 1 on the speedup<1 path - cosmetic
+(exit code conflates "verify failed" with "GPU slower than CPU");
+left as-is, the PASS/FAIL line is authoritative.
