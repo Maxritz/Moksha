@@ -1,4 +1,5 @@
 #include "src/moe/logical_cache.h"
+#include "src/core/fast_exp.h"
 #include <cmath>
 
 namespace moksha {
@@ -111,7 +112,7 @@ uint32_t LogicalCache::route_and_update(uint32_t layer, uint32_t seq_pos, uint32
 
     if (router_func_ == RouterFunc::SIGMOID) {
         for (uint32_t e = 0; e < n_total; ++e) {
-            const float p  = 1.0f / (1.0f + std::exp(-raw_gate_logits[e]));
+            const float p  = 1.0f / (1.0f + fast_expf(-raw_gate_logits[e]));
             base_probs[e]  = p;
             float sc       = p;
             if (router_bias && e < n_experts_) sc += router_bias[e];
@@ -127,7 +128,7 @@ uint32_t LogicalCache::route_and_update(uint32_t layer, uint32_t seq_pos, uint32
         }
         float sum_exp = 0.0f;
         for (uint32_t e = 0; e < n_total; ++e) {
-            base_probs[e] = std::exp(raw_gate_logits[e] - max_l);
+            base_probs[e] = fast_expf(raw_gate_logits[e] - max_l);
             sum_exp += base_probs[e];
         }
         const float inv_sum = 1.0f / (sum_exp + 1e-12f);

@@ -1,5 +1,6 @@
 #pragma once
 #include "src/kv/turbo_roto_kv.h"
+#include "src/core/fast_exp.h"
 #include <cmath>
 #include <immintrin.h>
 
@@ -21,8 +22,10 @@ struct alignas(64) Row {
 
     float update(float score, unsigned d) noexcept {
         const float m = score > max_score ? score : max_score;
-        const float a = m == max_score ? 1.f : std::exp(max_score-m);
-        const float p = score == m ? 1.f : std::exp(score-m);
+        // fast_expf is bit-identical to std::exp(float) (exhaustively verified
+        // in tools/verify_fast_exp.cpp) and avoids MinGW's 42 ns x87 expf.
+        const float a = m == max_score ? 1.f : fast_expf(max_score-m);
+        const float p = score == m ? 1.f : fast_expf(score-m);
         if (a != 1.f) {
             for (unsigned i=0; i<d; ++i) {
                 rot[i] *= a;
@@ -34,6 +37,47 @@ struct alignas(64) Row {
         return p;
     }
 };
+
+/** Vectorized online-softmax update for FOUR rows (the packed4 path).
+ * Computes the four exponentials in one AVX2 double-precision call
+ * (fast_expf4) and keeps exactly the arithmetic of Row::update:
+ *   - m = max(score, max_score)
+ *   - a = (score > max_score) ? exp(max_score - score) : 1
+ *   - p = (score > max_score) ? 1 : exp(score - max_score)
+ *   - rescale rot/exact by a when a != 1
+ *   - sum = sum*a + p; max_score = m
+ * Bit-identical to four Row::update() calls because fast_expf4 returns the
+ * same bits as std::exp(float) for every float input (verified exhaustively).
+ */
+PF_TARGET inline void update4(Row* rows, const float* scores, float scale,
+                               unsigned d, float* p_out) noexcept {
+    float s[4];
+    float ex[4];
+    for (unsigned r = 0; r < 4; ++r) s[r] = scores[r] * scale;
+    for (unsigned r = 0; r < 4; ++r) ex[r] = -std::fabs(s[r] - rows[r].max_score);
+    float e[4];
+    fast_expf4(ex, e);
+    for (unsigned r = 0; r < 4; ++r) {
+        Row& row = rows[r];
+        const float score = s[r];
+        const bool raised = score > row.max_score;
+        const float m = raised ? score : row.max_score;
+        const float a = raised ? e[r] : 1.0f;
+        const float p = raised ? 1.0f : e[r];
+        if (a != 1.0f) {
+            const __m256 va = _mm256_set1_ps(a);
+            unsigned i = 0;
+            for (; i + 8 <= d; i += 8) {
+                _mm256_storeu_ps(row.rot + i, _mm256_mul_ps(_mm256_loadu_ps(row.rot + i), va));
+                _mm256_storeu_ps(row.exact + i, _mm256_mul_ps(_mm256_loadu_ps(row.exact + i), va));
+            }
+            for (; i < d; ++i) { row.rot[i] *= a; row.exact[i] *= a; }
+        }
+        row.sum = row.sum * a + p;
+        row.max_score = m;
+        p_out[r] = p;
+    }
+}
 
 /** Unpack each K block once. Preserve the signed Q8 dot, per-block
  * scaling order and FP16 horizontal reduction of turbo_roto_kv.cpp.

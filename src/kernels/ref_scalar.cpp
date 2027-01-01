@@ -1,4 +1,5 @@
 #include "src/kernels/dispatch.h"
+#include "src/core/fast_exp.h"
 #include "src/kernels/ggml_iq_tables.h"
 #include <cmath>
 #include <vector>
@@ -1501,7 +1502,7 @@ void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
         for (size_t i = 0; i < n; ++i) {
             const float g = (gate[i] > lim) ? lim : gate[i];
             const float u = (up[i] > lim) ? lim : ((up[i] < -lim) ? -lim : up[i]);
-            const float silu = g / (1.0f + std::exp(-1.702f * g));
+            const float silu = g / (1.0f + fast_expf(-1.702f * g));
             out[i] = silu * (u + 1.0f);
         }
         return;
@@ -1509,7 +1510,7 @@ void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
     // Default: SwiGLU = SiLU(gate) * up
     for (size_t i = 0; i < n; ++i) {
         const float g = gate[i];
-        const float silu = g / (1.0f + std::exp(-g));
+        const float silu = g / (1.0f + fast_expf(-g));
         out[i] = silu * up[i];
     }
 }

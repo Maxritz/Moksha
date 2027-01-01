@@ -1,4 +1,5 @@
 #include "src/kv/kv_cache.h"
+#include "src/core/fast_exp.h"
 #include "src/vm/layer_trace.h"
 #include "src/core/topology.h"
 #include <cmath>
@@ -230,7 +231,7 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
         // SiLU comes AFTER the conv and BEFORE the split into x / B / C, per upstream
         // (ggml_silu is applied to the whole xBC block). Missing it left B and C raw and
         // the scan immediately diverged.
-        conv_out[ch] = acc / (1.0f + std::exp(-acc));
+        conv_out[ch] = acc / (1.0f + fast_expf(-acc));
     }
     // Advance the ring with the CURRENT raw row (before it is overwritten next step).
     if (hist > 0) {
@@ -252,8 +253,8 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
     for (uint32_t h = 0; h < n_head; ++h) {
         const float dt_raw = dtp[h] + (dt_bias ? dt_bias[h] : 0.0f);
         // softplus, in the same form as ggml_compute_softplus_f32.
-        const float dt = (dt_raw > 20.0f) ? dt_raw : std::log1p(std::exp(dt_raw));
-        const float dA = std::exp(dt * a[h]);
+        const float dt = (dt_raw > 20.0f) ? dt_raw : std::log1p(fast_expf(dt_raw));
+        const float dA = fast_expf(dt * a[h]);
         const uint32_t g = h / g_span;
 
         for (uint32_t j = 0; j < head_dim; ++j) {
@@ -276,7 +277,7 @@ bool KvCache::mamba2_step(uint32_t layer, const float* xbc, const float* conv_w,
             // instead is a different function and was the last discrepancy here.
             const float zz = z[dim];
             scan_raw[dim] = yv;   // pre-gate, for the trace only
-            out[dim] = (zz / (1.0f + std::exp(-zz))) * yv;
+            out[dim] = (zz / (1.0f + fast_expf(-zz))) * yv;
         }
     }
 
@@ -760,8 +761,8 @@ void KvCache::attention_decode(uint32_t layer, uint32_t seq_pos, const KernelTab
             // Skipping the libm call there is bit-identical and saves one of
             // the two exp() calls per attend (~53 ns/attend measured in the
             // s1-mini attn_batch phase, 30% of prefill).
-            const float alpha = (m_new == m_prev) ? 1.0f : std::exp(m_prev - m_new);
-            const float p_t   = std::exp(score - m_new);
+            const float alpha = (m_new == m_prev) ? 1.0f : fast_expf(m_prev - m_new);
+            const float p_t   = fast_expf(score - m_new);
 
             if (not_first) {
                 // alpha == 1.0f exactly when the score did not raise the
@@ -980,7 +981,7 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                         if constexpr (Packed)
                             prefill::dot4_packed(rows,scales,kv.key_slot_ptr(c.layer,t,kh),d,scores);
                         else prefill::dot4<Roto>(rows,kv.key_slot_ptr(c.layer,t,kh),d,scores);
-                        for (unsigned r=0; r<4; ++r) p[r]=rows[r].update(scores[r]*scale,d);
+                        prefill::update4(rows,scores,scale,d,p);
                         prefill::madd4<Roto>(rows,kv.val_slot_ptr(c.layer,t,kh),d,p);
                     }
                 };
@@ -1194,8 +1195,8 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
 
                         const float mp    = m_prev[qi];
                         const float m_new = (score > mp) ? score : mp;
-                        const float alpha = (m_new == mp) ? 1.0f : std::exp(mp - m_new);
-                        const float p_t   = std::exp(score - m_new);
+                        const float alpha = (m_new == mp) ? 1.0f : fast_expf(mp - m_new);
+                        const float p_t   = fast_expf(score - m_new);
 
                         float* a_rot = acc_rot + static_cast<size_t>(qi) * vd;
                         float* a_ex  = acc_exact + static_cast<size_t>(qi) * vd;
@@ -1344,8 +1345,8 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
             // Skipping the libm call there is bit-identical and saves one of
             // the two exp() calls per attend (~53 ns/attend measured in the
             // s1-mini attn_batch phase, 30% of prefill).
-            const float alpha = (m_new == m_prev) ? 1.0f : std::exp(m_prev - m_new);
-            const float p_t   = std::exp(score - m_new);
+            const float alpha = (m_new == m_prev) ? 1.0f : fast_expf(m_prev - m_new);
+            const float p_t   = fast_expf(score - m_new);
 
             if (not_first) {
                 // alpha == 1.0f exactly when the score did not raise the
@@ -1451,7 +1452,7 @@ void KvCache::gdn_conv1d_silu_inplace(uint32_t layer, float* x_inout, uint32_t c
         h[hist_k - 1] = cur;
 
         if (conv_weight) {
-            x_inout[ch] = acc / (1.0f + std::exp(-acc));
+            x_inout[ch] = acc / (1.0f + fast_expf(-acc));
         }
     }
 }
@@ -1577,7 +1578,7 @@ void KvCache::gdn_step_and_query(uint32_t layer, const float* q_heads, const flo
                 const float* zh = c->z_gate + static_cast<size_t>(vh) * c->dv;
                 for (uint32_t col = 0; col < c->dv; ++col) {
                     const float z = zh[col];
-                    oh[col] *= z / (1.0f + std::exp(-z));
+                    oh[col] *= z / (1.0f + fast_expf(-z));
                 }
             }
         };
@@ -1702,7 +1703,7 @@ void KvCache::gdn_step_and_query(uint32_t layer, const float* q_heads, const flo
                 const float* zh = c->z_gate + static_cast<size_t>(h) * c->vd;
                 for (uint32_t col = 0; col < c->vd; ++col) {
                     const float z = zh[col];
-                    oh[col] *= z / (1.0f + std::exp(-z));
+                    oh[col] *= z / (1.0f + fast_expf(-z));
                 }
             }
         }

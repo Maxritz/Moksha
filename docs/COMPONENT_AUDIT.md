@@ -1217,3 +1217,28 @@ Interleaved A/B (chunk32 binary vs chunk64 binary, s1-mini IQ3_M, 8 pairs,
 Verification: ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS,
 Gate BN 29/29, test_prefill_tile PASS (batch 32 and 64), pf_compare verify
 PASS, s1-mini 24-tok hash unchanged (D0DC4721...).
+
+### 14.29 packed4 attention: softmax/fast-exp is 65% - fast bit-exact expf (2027-01-01)
+
+Ablation: packed4 attention was 105 ms on test_prefill_tile (mode=1 d=128 12T). Replacing the per-row `Row::update` with a constant p (no exp/rescale) dropped it to 37.0 ms (65%), skipping madd gave 85.5 ms (19%), skipping dot gave 89.2 ms (15%). `Row::update` was calling `std::exp(float)`, which on this MinGW/UCRT toolchain resolves to MinGW's `expf` wrapper around the x87 `__expl_internal` double exp: measured 41-44 ns/call vs ~3.5 ns for a fast AVX2 polynomial. At 1724 tokens a decode step makes 1724*16*28 = 772k exp calls -> ~32 ms/token.
+
+Fix: new `src/core/fast_exp.h`:
+- `fast_expf(float)`: Cody-Waite range reduction, degree-11 Taylor polynomial in double on [-ln2/2,ln2/2], 2^n exponent scaling; falls back to `std::exp(x)` when |x| > 80 or when the double result is within 1024 double ulps of a float rounding midpoint. Bit-identical to `std::exp(float)` by construction.
+- `fast_expf4(const float*, float*)`: AVX2 4-lane version (double math), same fallback per lane.
+- Integrated into `prefill_rows4.h` (`Row::update` and a new `update4` used by the packed4 loop), all `std::exp` sites in `kv_cache.cpp` (attention_decode, attention_decode_batch generic + grouped, GDN conv/step), `engine.cpp` (z-gate, GDN alpha/beta, router gate, sampler), `sampler.cpp`, `ref_scalar.cpp`, `ard_directory.cpp`, `logical_cache.cpp`.
+
+Verification:
+- `tools/verify_fast_exp.cpp` (exhaustive over all 2^32 float bit patterns, 12 threads, 25.5 s): "checked 4294967296 float bit patterns on 12 threads: scalar mismatches=0 vec4 mismatches=0".
+- `tests/test_fast_exp.cpp` (Gate BF, ctest, 4 checks, 8 exponents x all 2^23 mantissas +/- plus 1M random) passes.
+- `test_prefill_tile` mode=1 d=128: 94-96 ms -> 35.4 ms (2.7x), "PASS bitwise batch vs single row".
+- s1-mini (5 reps, 12T, seed 42): 512-token prefill 1579.9 ms = 324.1 tok/s (was 297.5); 1724-token prefill 6774.4 ms = 254.5 tok/s (was 185.8). Decode 512-prompt 32 tokens: 46.3 tok/s (was ~30).
+- Interleaved A/B vs the pre-fast-exp binary (moksha_chunk32.exe, which is commit 5ee312e with chunk 32):
+  - 512-token prompt: prefill paired median reduction 19.36%, decode reduction 5.27%
+  - 1724-token prompt: prefill paired median reduction 35.25%, decode reduction 15.16%
+  - both HASH-IDENTICAL (generation hashes, e.g. 98908C6E... at 1724 context)
+- All real models checked byte-identical vs the pre-fast-exp binary on a fixed prompt:
+  Llama-3.2-1B Q8_0, MiniCPM5-2B Q4_K_M, Tiny-Moe Q4_K_M, Ternary-Bonsai-2-2B PTQ1_0, BitNet-2B TQ2_0.
+- s1-mini 24-tok prompt512 hash unchanged: D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26
+- ctest 48/48, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29, Gate BF 4/4.
+
+llama.cpp CPU reference remaining (measured in 14.23): pp512 684.51 tok/s, pp1724 493.46 tok/s. Moksha is now 324.1 / 254.5 tok/s = 0.47x / 0.52x (was 0.43x / 0.38x at the start of this turn).

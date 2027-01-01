@@ -1,4 +1,5 @@
 #include "src/vm/engine.h"
+#include "src/core/fast_exp.h"
 #include "src/vm/binding_spec.h"
 #include "src/vm/tensor_accounting.h"
 #include "src/core/route_digest.h"
@@ -141,7 +142,7 @@ void build_target_probs(const float* logits, uint32_t n_vocab, const moksha_samp
     const float max_l = cands[0].val * inv_t;
     double sum = 0.0;
     for (uint32_t i = 0; i < n_keep; ++i) {
-        cands[i].val = std::exp(cands[i].val * inv_t - max_l);
+        cands[i].val = fast_expf(cands[i].val * inv_t - max_l);
         sum += cands[i].val;
     }
     const float inv_sum = static_cast<float>(1.0 / (sum + 1e-12));
@@ -2040,12 +2041,12 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             for (uint32_t sh = 0; sh < ssm_heads; ++sh) {
                 const float raw_a = alpha_h[sh] + (lb.ssm_dt_bias_f32 ? lb.ssm_dt_bias_f32[sh] : 0.0f);
                 if (lb.ssm_a_f32) {
-                    const float sp = (raw_a > 20.0f) ? raw_a : std::log1p(std::exp(raw_a));
+                    const float sp = (raw_a > 20.0f) ? raw_a : std::log1p(fast_expf(raw_a));
                     alpha_h[sh]    = lb.gdn_a_is_neg_exp
-                                         ? std::exp(lb.ssm_a_f32[sh] * sp)
-                                         : std::exp(-std::exp(lb.ssm_a_f32[sh]) * sp);
+                                         ? fast_expf(lb.ssm_a_f32[sh] * sp)
+                                         : fast_expf(-fast_expf(lb.ssm_a_f32[sh]) * sp);
                 } else {
-                    alpha_h[sh] = 1.0f / (1.0f + std::exp(-raw_a));
+                    alpha_h[sh] = 1.0f / (1.0f + fast_expf(-raw_a));
                 }
             }
             alpha_ptr = alpha_h;
@@ -2068,7 +2069,7 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
             kernels_.gemv_rows(lb.ssm_beta.type, lb.ssm_beta.ptr, x_bt, act_q8k_, act_q80_,
                                beta_h, ssm_heads, hp_.d_model, 0ULL, false);
             for (uint32_t sh = 0; sh < ssm_heads; ++sh) {
-                beta_h[sh] = 1.0f / (1.0f + std::exp(-beta_h[sh]));
+                beta_h[sh] = 1.0f / (1.0f + fast_expf(-beta_h[sh]));
             }
             beta_ptr = beta_h;
         }
@@ -2169,7 +2170,7 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
 
         if (lb.wq_has_interleaved_gate) {
             for (uint32_t i = 0; i < ao_dim; ++i) {
-                attn_out_[i] *= 1.0f / (1.0f + std::exp(-z_gate_buf_[i]));
+                attn_out_[i] *= 1.0f / (1.0f + fast_expf(-z_gate_buf_[i]));
             }
         }
         // BitNet b1.58: RMSNorm over the attention read-out before wo.
@@ -2480,7 +2481,7 @@ void MokshaEngine::execute_shared_expert(uint32_t layer, uint32_t seq_pos, bool 
         float g_raw = 0.0f;
         kernels_.gemv_rows(lb.w_shexp_gate_inp.type, lb.w_shexp_gate_inp.ptr,
                            x_sg, act_q8k_, act_q80_, &g_raw, 1, hp_.d_model, 0ULL, false);
-        scale = 1.0f / (1.0f + std::exp(-g_raw));
+        scale = 1.0f / (1.0f + fast_expf(-g_raw));
     }
 
     for (uint32_t i = 0; i < hp_.d_model; ++i) {
@@ -3439,7 +3440,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                     const float* z    = pf_z_gate_ + static_cast<size_t>(b) * z_stride;
                     const uint32_t gn = (ao_dim < q_dim) ? ao_dim : q_dim;
                     for (uint32_t i = 0; i < gn; ++i) {
-                        aob[i] *= 1.0f / (1.0f + std::exp(-z[i]));
+                        aob[i] *= 1.0f / (1.0f + fast_expf(-z[i]));
                     }
                 }
                 // BitNet b1.58: RMSNorm over the attention read-out before wo.
@@ -3701,7 +3702,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                         const float* x=prepare_act_for_weights(x_in,d_m,w.hadamard_fwd,false,
                             ggml_uses_q8_K(w.type),ggml_uses_q8_0(w.type));
                         kernels_.gemv_rows(w.type,w.ptr,x,act_q8k_,act_q80_,&raw,1,d_m,0ULL,false);
-                        scale=1.f/(1.f+std::exp(-raw));
+                        scale=1.f/(1.f+fast_expf(-raw));
                     }
                     const auto* y=pf_ffn_out_+size_t(b)*d_m;
                     for(unsigned i=0;i<d_m;++i) hb[i]+=scale*y[i];
@@ -4637,7 +4638,7 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
                         kernels_.gemv_rows(lb.w_shexp_gate_inp.type, lb.w_shexp_gate_inp.ptr,
                                            x_sg, act_q8k_, act_q80_, &g_raw, 1, hp_.d_model,
                                            0ULL, false);
-                        const float scale = 1.0f / (1.0f + std::exp(-g_raw));
+                        const float scale = 1.0f / (1.0f + fast_expf(-g_raw));
                         execute_dense_ffn(inst.layer_idx, kv_.slot_pos(sl), /*is_prefill=*/false,
                                           lb, x, vec_l2_norm(x, hp_.d_model), ffn_out_);
                         for (uint32_t i = 0; i < hp_.d_model; ++i) h[i] += scale * ffn_out_[i];
@@ -4753,7 +4754,7 @@ uint32_t MokshaEngine::draft_ram_spine_tokens(int32_t cur_token, uint32_t max_k,
                         float g_raw = 0.0f;
                         kernels_.gemv_rows(lb.w_shexp_gate_inp.type, lb.w_shexp_gate_inp.ptr,
                                            x_sg, act_q8k_, act_q80_, &g_raw, 1, hp_.d_model, 0ULL, false);
-                        sg = 1.0f / (1.0f + std::exp(-g_raw));
+                        sg = 1.0f / (1.0f + fast_expf(-g_raw));
                     }
                     for (uint32_t i = 0; i < hp_.d_model; ++i) d_h[i] += sg * proj_out_[i];
                 }

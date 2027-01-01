@@ -1,4 +1,5 @@
 #include "src/tokenizer/sampler.h"
+#include "src/core/fast_exp.h"
 #include <algorithm>
 #include <cmath>
 
@@ -153,7 +154,7 @@ int32_t sample_logits(const float* logits, uint32_t n_vocab, const moksha_sample
     const float max_l    = cands[0].val * inv_temp;
     float sum_p          = 0.0f;
     for (uint32_t i = 0; i < active; ++i) {
-        const float p = std::exp(cands[i].val * inv_temp - max_l);
+        const float p = fast_expf(cands[i].val * inv_temp - max_l);
         cands[i].val  = p;
         sum_p += p;
     }

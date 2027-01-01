@@ -321,6 +321,7 @@ foreach(t
     test_gateAN_tensor_accounting
     test_gateAO_vulkan_struct_constants
     test_gate_bitnet
+    test_fast_exp
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)
@@ -346,3 +347,8 @@ foreach(pf_tool pf_compare pf_fixture pf_matrix test_pf_math)
     add_executable(${pf_tool} EXCLUDE_FROM_ALL tests/${pf_tool}.cpp)
     target_link_libraries(${pf_tool} PRIVATE moksha_lib)
 endforeach()
+
+# Exhaustive bit-exactness check for src/core/fast_exp.h over all 2^32 float
+# bit patterns (25 s on 12 threads). Run manually after touching fast_exp.h.
+add_executable(verify_fast_exp EXCLUDE_FROM_ALL tools/verify_fast_exp.cpp)
+target_include_directories(verify_fast_exp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})

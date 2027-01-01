@@ -1,4 +1,5 @@
 #include "src/ard/ard_directory.h"
+#include "src/core/fast_exp.h"
 #include <cmath>
 #include <cstring>
 
@@ -25,12 +26,12 @@ inline void sort_panel_order_asc(uint32_t* order, const float* vals, uint32_t M)
 inline float eval_act_scalar_mag(ActKind act, float g, float swiglu_limit) noexcept {
     switch (act) {
         case ActKind::SWIGLU: {
-            return std::fabs(g / (1.0f + std::exp(-g)));
+            return std::fabs(g / (1.0f + fast_expf(-g)));
         }
         case ActKind::SWIGLU_OAI: {
             const float lim = (swiglu_limit > 0.0f) ? swiglu_limit : 7.0f;
             if (g > lim) g = lim;
-            return std::fabs(g / (1.0f + std::exp(-1.702f * g)));
+            return std::fabs(g / (1.0f + fast_expf(-1.702f * g)));
         }
         case ActKind::RELU2: {
             return (g > 0.0f) ? (g * g) : 0.0f;
@@ -241,7 +242,7 @@ ArdPanelMask ArdController::screen_panels_pre_ffn(uint32_t layer, uint32_t seq_p
                                   c->x_norm, nullptr, c->x_q80, band_out, 4, c->meta->d_model, 0ULL, false);
             const float gz = std::sqrt(band_out[0] * band_out[0] + band_out[1] * band_out[1] +
                                        band_out[2] * band_out[2] + band_out[3] * band_out[3]);
-            gate_e = gz / (1.0f + std::exp(-gz));
+            gate_e = gz / (1.0f + fast_expf(-gz));
         }
         const float raw = c->meta->down_spec_est[p] * gate_e * up_e * c->inv_h + 1e-6f;
         if (c->out_raw_rho) c->out_raw_rho[p] = raw;
