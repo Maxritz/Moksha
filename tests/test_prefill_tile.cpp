@@ -61,8 +61,12 @@ int main(int argc,char** argv){
     ThreadPool pool;
     if(!pool.init(argc>1?std::atoi(argv[1]):2)) return 1;
     for(auto mode:{MOKSHA_KV_ROTO4,MOKSHA_KV_FP16}){
-        for(unsigned d:{32,64,96,128,256})
+        for(unsigned d:{32,64,96,128,256}) {
             if(!check(pool,d,317,6,2,mode,32,false)) return 2;
+            // The engine's prefill chunk is 64 (src/vm/engine.h kPrefillChunk);
+            // exercise that width on the tile path too (chunks at base_pos>=64).
+            if(!check(pool,d,317,6,2,mode,64,false)) return 2;
+        }
         if(argc>1) for(unsigned d:{64,128})
             if(!check(pool,d,1724,8,4,mode,32,true)) return 3;
     }

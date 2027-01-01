@@ -29,15 +29,16 @@ public:
     static constexpr uint32_t kExactSinkSlots   = 4;
     static constexpr uint32_t kExactLocalWindow = 16;
     // >= kExactLocalWindow + kPrefillChunk + kMaxSpecSnapshots -> the batched
-    // prefill path stores a whole kPrefillChunk(=32)-token chunk's KV BEFORE
+    // prefill path stores a whole kPrefillChunk(=64)-token chunk's KV BEFORE
     // running that chunk's attention (one pool dispatch over B x n_heads).
     // With a 32-slot ring, storing token t overwrote the cell holding t-32,
     // so tokens earlier in the chunk read clobbered exact-local cells for
     // their last-window positions (measured: batched-vs-interleaved layer
     // traces diverged at layer 1 attn_heads; the traced last token matched,
-    // proving only in-chunk earlier tokens were hit). 64 = 16 window + 32
-    // in-flight chunk + 8 spec snapshots + margin.
-    static constexpr uint32_t kExactLocalRing   = 64;
+    // proving only in-chunk earlier tokens were hit).
+    // 128 = 16 window + 64 in-flight chunk + 8 spec snapshots + margin
+    // (was 64 when kPrefillChunk was 32).
+    static constexpr uint32_t kExactLocalRing   = 128;
     static constexpr uint32_t kExactSlotsPerLayer = kExactSinkSlots + kExactLocalRing;
 
     static size_t estimate_arena_bytes(const ModelHParams& hp, uint32_t max_seq_len,

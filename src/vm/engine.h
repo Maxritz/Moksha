@@ -488,7 +488,7 @@ private:
     SplitMix64        sample_rng_{0x9E3779B97F4A7C15ULL};
     bool              rng_seeded_   = false;
 
-    static constexpr uint32_t kPrefillChunk = 32;
+    static constexpr uint32_t kPrefillChunk = 64;
     static constexpr uint32_t kMaxSpecBatch = 9; // Up to K=8 draft + 1 input token
     float*            pf_h_         = nullptr;
     float*            pf_h_prev_    = nullptr;
@@ -627,7 +627,7 @@ private:
 
 // ----------------------------------------------------------------------------
 // Prefill scratch rows used by the arena floor estimate (mirrors MokshaEngine::kPrefillChunk)
-constexpr uint32_t kPrefillScratchRows = 32;
+constexpr uint32_t kPrefillScratchRows = 64;
 
 // Shared arena planner. Both moksha_plan_memory() and MokshaEngine::open() route
 // through this so a pre-flight plan can never drift from what open() reserves.

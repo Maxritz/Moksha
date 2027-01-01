@@ -906,7 +906,7 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
                                : 0u;
     if (tile_enabled && (!ablate || !std::atoi(ablate)) &&
         cpu.has_avx2 && cpu.has_f16c && cpu.has_fma3 &&
-        B >= 4 && B <= 32 && base_pos >= 64 &&
+        B >= 4 && B <= 64 && base_pos >= 64 &&
         base_pos < layer_caps_[layer] && B <= layer_caps_[layer] - base_pos &&
         !window && !head_top_m_set_ && !sparse_top_m_ &&
         dim <= prefill::kPfMaxDim && dim % 32 == 0 && hp_.eff_v_head_dim() == dim &&

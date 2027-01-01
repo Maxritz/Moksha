@@ -1154,3 +1154,60 @@ components:
 Also verified moksha-serve.exe on Windows answers /health 200 and
 /v1/completions 200 with Tiny-Moe.Q4_K_M.
 ctest 47/47 passed.
+
+### 14.27 Remaining batch GEMM branches (IQ4_NL/IQ4_XS/Q4_1/Q5_0/Q5_1/Q1_0/PQ1_0/Q2_0/PQ2_0) (2027-01-01)
+
+Added decode-once batch branches in `avx2_gemm_batch_rows` for every remaining
+type that had a GEMV kernel but fell through to per-token GEMV:
+- IQ4_NL, IQ4_XS (MOKSHA_NO_IQ4NL_BATCH / MOKSHA_NO_IQ4XS_BATCH)
+- Q4_1 (MOKSHA_NO_Q41_BATCH)
+- Q5_0/Q5_1 (MOKSHA_NO_Q5XBATCH)
+- Q1_0/PQ1_0 (MOKSHA_NO_Q1XBATCH)
+- Q2_0/PQ2_0 (MOKSHA_NO_Q2X0BATCH)
+
+Each mirrors its LUT GEMV exactly (same block order, fp32 scale product order,
+integer reductions, float accumulation); Q5_0/Q5_1 use an explicit `_mm_add_ss`
+so the final add is not FMA-contracted differently from the GEMV's `_mm_add_ps`.
+Activation-side sums (sum(x) and q8_0 scale) are hoisted out of the row loop as
+the GEMV does. Kernel harness parity list now covers 29 types; ALL 29 report
+"[OK] B=8 batch rows bit-identical to per-token gemv" (0 WARN).
+
+Kernel probe (rows=256 k=4096, 12T, B=32 GFLOP/s):
+- IQ4_NL  29.9 (B=1 19.7)
+- IQ4_XS  50.2 (B=1 34.0)
+- Q4_1    32.1 (B=1 22.3)
+- Q5_0    26.5 (B=1 20.2)
+- Q5_1    28.7 (B=1 16.2)
+- Q1_0    34.6 (B=1 33.3)
+- PQ1_0   34.9 (B=1 31.8)
+- Q2_0    38.2 (B=1 17.5)
+- PQ2_0   37.7 (B=1 17.8)
+
+### 14.28 Prefill chunk 32 -> 64 (kPrefillChunk) (2027-01-01)
+
+`src/vm/engine.h`: kPrefillChunk 32 -> 64, kPrefillScratchRows 32 -> 64.
+`src/kv/kv_cache.h`: kExactLocalRing 64 -> 128 (>= 16 window + 64 in-flight
+chunk + 8 spec snapshots); `src/kv/kv_cache.cpp`: attention tile fast path
+accepts B <= 64. `src/vm/engine.cpp` stacks/arena already scale with
+kPrefillChunk. `tests/test_prefill_tile.cpp` now also runs batch=64.
+
+Interleaved A/B (chunk32 binary vs chunk64 binary, s1-mini IQ3_M, 8 pairs,
+12T, seed 42, --no-spec):
+- 512-token prompt: paired median prefill reduction 6.85% (per-pair 6.1, 4.3,
+  6.0, 6.8, 6.9, 7.8, 2.5, 7.0), hash IDENTICAL (8462A0F3...)
+- 1724-token prompt: paired median prefill reduction 6.24% (per-pair 12.4, 8.2,
+  6.2, 4.4, 1.1, 5.2, 10.8, 1.9), hash IDENTICAL (EEF6950D...)
+- 5-rep absolute numbers with chunk=64 on s1-mini: 512 tok median 1720.72 ms =
+  297.5 tok/s; 1724 tok median 9280.94 ms = 185.8 tok/s (was 270.2 / 169.7).
+- chunk=128 was tried and was SLOWER (512 tok median 1965.9 ms = 260.4 tok/s),
+  so 64 is kept.
+- KV footprint s1-mini 4096 ctx: 140.69 -> 147.69 MiB (exact ring 64 -> 128).
+- bitnet/ternary prefill roughly neutral (bitnet paired 0.22% median, hash
+  identical).
+- F16C + abs() hoist in prefill_rows4.h was tried and measured NOISE-level
+  (old/new alternating 6 pairs: 96.4-97.6 ms both); reverted to keep the diff
+  minimal.
+
+Verification: ctest 47/47, gateA PASS, selfcheck ALL PASS, test_iq PASS,
+Gate BN 29/29, test_prefill_tile PASS (batch 32 and 64), pf_compare verify
+PASS, s1-mini 24-tok hash unchanged (D0DC4721...).
