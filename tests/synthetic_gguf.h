@@ -4,6 +4,7 @@
 #include "src/core/types.h"
 #include "src/kernels/dispatch.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -520,6 +521,11 @@ struct SynthModelSpec {
 
     bool        relu2_ffn          = false;
     bool        include_mtp        = false;
+    // BitNet b1.58 layout: write <arch>.hidden_activation = "relu2" plus the per-layer
+    // attn_sub_norm.weight (width ao_dim) and ffn_sub_norm.weight (width n_ff) tensors.
+    bool        bitnet_sub_norms   = false;
+    // All-ones sub-norm gains instead of the deterministic 1+-0.1 gains (BN5 negative).
+    bool        bitnet_sub_norm_unit = false;
 
     // Test-only: extra tensors that are NOT part of any contract, written on top of a
     // complete, loadable model. They model the real case Gate AN exists for -- a newer
@@ -615,6 +621,7 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     }
     if (s.n_dense_layers > 0) b.add_kv_u32(k("leading_dense_block_count"), s.n_dense_layers);
     if (s.relu2_ffn) b.add_kv_str("moksha.activation", "relu2");
+    if (s.bitnet_sub_norms) b.add_kv_str(k("hidden_activation"), "relu2");
     if (s.zc_override >= 0) {
         b.add_kv_u32("moksha.zero_centered_rmsnorm", s.zc_override ? 1u : 0u);
     }
@@ -680,6 +687,26 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
         if (s.include_attn_norm) {
             std::snprintf(tname, sizeof(tname), "blk.%u.attn_norm.weight", l);
             b.add_tensor_1d_f32(tname, s.d_model, ones.data());
+        }
+        if (s.bitnet_sub_norms) {
+            // BitNet b1.58 sub-layer RMSNorm gains: one over the attention read-out
+            // (width ao_dim) and one over the FFN activation (width n_ff). Non-unit
+            // deterministic values so failing to apply them changes the logits;
+            // bitnet_sub_norm_unit writes all-ones instead (BN5 comparison).
+            std::vector<float> sub_a(ao_dim), sub_f(s.n_ff);
+            if (s.bitnet_sub_norm_unit) {
+                std::fill(sub_a.begin(), sub_a.end(), 1.0f);
+                std::fill(sub_f.begin(), sub_f.end(), 1.0f);
+            } else {
+                fill_deterministic_weights(sub_a, ao_dim, 0x7100ULL + l, 0.1f);
+                fill_deterministic_weights(sub_f, s.n_ff, 0x7200ULL + l, 0.1f);
+                for (auto& x : sub_a) x += 1.0f;
+                for (auto& x : sub_f) x += 1.0f;
+            }
+            std::snprintf(tname, sizeof(tname), "blk.%u.attn_sub_norm.weight", l);
+            b.add_tensor_1d_f32(tname, ao_dim, sub_a.data());
+            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_sub_norm.weight", l);
+            b.add_tensor_1d_f32(tname, s.n_ff, sub_f.data());
         }
 
         const bool layer_is_gdn = (s.gdn_stride > 0) && (((l + 1) % s.gdn_stride) != 0);

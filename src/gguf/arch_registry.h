@@ -7,9 +7,10 @@ namespace moksha {
 
 enum class ActKind : uint8_t {
     SWIGLU     = 0, // silu(gate) * up
-    RELU2      = 1, // max(0, up)^2 (Nemotron-H / FLINT MoE — exact-zero Track A friendly!)
+    RELU2      = 1, // max(0, up)^2 (Nemotron-H / FLINT MoE - exact-zero Track A friendly!)
     GELU       = 2, // gelu(gate) * up (Gemma 2 / 3 / 4)
-    SWIGLU_OAI = 3  // clamped SwiGLU (GPT-OSS)
+    SWIGLU_OAI = 3, // clamped SwiGLU (GPT-OSS)
+    RELU2_GATED = 4 // relu(gate)^2 * up (BitNet b1.58 FFN: squared ReLU on the gate)
 };
 
 enum class RouterFunc : uint8_t {
@@ -50,7 +51,8 @@ enum class ArchFamily : uint8_t {
     INTELLIGENT_MOE = 17, // Step-3.5-Flash, Dots.llm1, Hunyuan-MoE, Ernie-4.5-MoE, MiMo-MoE, OLMoE, Granite-MoE
     QWEN35          = 18, // Qwen 3.5 Dense Hybrid (3:1 Gated DeltaNet + Full Attention + Bonsai Hadamard + NextN MTP)
     QWEN35_MOE      = 19, // Qwen 3.5 MoE Hybrid (3:1 Gated DeltaNet + Full Attention + Sparse MoE + NextN MTP)
-    FALCON_H1       = 20  // Falcon-H1 / parallel attention + Mamba-2 hybrid
+    FALCON_H1       = 20, // Falcon-H1 / parallel attention + Mamba-2 hybrid
+    BITNET           = 21  // BitNet b1.58 (dense Llama-like + attn/ffn sub-norms, relu2)
 };
 
 enum class LayerAttnKind : uint8_t {

@@ -232,9 +232,17 @@ secant surrogates, and expert slots live in the frozen `StaticArena` for the lif
 Anything `llama.cpp` can quantize, Moksha can stream. Supported tensor formats (22):
 `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `Q2_K`, `Q3_K`,
 `Q4_K`, `Q5_K`, `Q6_K`, `TQ1_0`, `TQ2_0`, and PrismML Bonsai `Q1_0`, `PQ1_0`, `Q2_0`, `PQ2_0`,
-`PTQ1_0`. Architectures: Qwen 2/3/3-MoE/3.5/3.5-MoE/3.8-Flash/Next, DeepSeek V2/V3/V4/V4.1/R1,
+`PTQ1_0`. Architectures: Qwen 2/3/3-MoE/3.5/3.5-MoE/3.8-Flash/Next, BitNet b1.58,
+DeepSeek V2/V3/V4/V4.1/R1,
 Kimi-K2, GLM-4.5/5, MiniMax-M1/M2, GPT-OSS, Step-3.5-Flash, Dots.llm1, Nemotron-H, Llama-3/4,
 Gemma 2/3/4, FLINT MoE, Mixtral, OLMoE, and hybrid GDN/SWA variants of the above.
+
+BitNet b1.58 models (`general.architecture = bitnet`, `.hidden_activation = relu2`, TQ2_0
+weights, `attn_sub_norm`/`ffn_sub_norm`) load and run directly:
+
+```powershell
+.\build-win\bin\moksha.exe --model E:\bitnet-b1.58-2B-4T-TQ2_0.gguf --prompt "The capital of France is" --max-tokens 32 --threads 12 --no-spec
+```
 
 ### 4.2 `.moksha.bp`
 

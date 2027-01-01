@@ -58,6 +58,22 @@ MOKSHA_TARGET_AVX2 void avx2_act_fused(ActKind kind, const float* gate, const fl
         return;
     }
 
+    if (kind == ActKind::RELU2_GATED) {
+        // relu(gate)^2 * up (BitNet b1.58 FFN)
+        const __m256 zero = _mm256_setzero_ps();
+        size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            __m256 g = _mm256_max_ps(_mm256_loadu_ps(gate + i), zero);
+            __m256 u = _mm256_loadu_ps(up + i);
+            _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(g, g), u));
+        }
+        for (; i < n; ++i) {
+            const float g = (gate[i] > 0.0f) ? gate[i] : 0.0f;
+            out[i] = g * g * up[i];
+        }
+        return;
+    }
+
     if (kind == ActKind::SWIGLU) {
         const __m256 one  = _mm256_set1_ps(1.0f);
         const __m256 zero = _mm256_setzero_ps();

@@ -57,6 +57,7 @@ const char* family_name(moksha::ArchFamily f) {
         case ArchFamily::QWEN35:          return "QWEN35";
         case ArchFamily::QWEN35_MOE:      return "QWEN35_MOE";
         case ArchFamily::FALCON_H1:       return "FALCON_H1";
+        case ArchFamily::BITNET:          return "BITNET";
         default:                          return "(unrecognised value)";
     }
 }

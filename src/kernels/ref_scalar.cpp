@@ -1481,6 +1481,13 @@ void scalar_act_fused(ActKind kind, const float* MOKSHA_RESTRICT gate,
         }
         return;
     }
+    if (kind == ActKind::RELU2_GATED) {
+        for (size_t i = 0; i < n; ++i) {
+            const float g = (gate[i] > 0.0f) ? gate[i] : 0.0f;
+            out[i] = g * g * up[i];
+        }
+        return;
+    }
     if (kind == ActKind::GELU) {
         for (size_t i = 0; i < n; ++i) {
             const float g = gate[i];

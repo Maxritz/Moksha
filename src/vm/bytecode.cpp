@@ -236,6 +236,11 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
     lb.q_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.head_dim, arena);
     std::snprintf(name, sizeof(name), "blk.%u.attn_k_norm.weight", l);
     lb.k_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.head_dim, arena);
+    // BitNet b1.58: RMSNorm on the attention read-out (width n_heads*v_head_dim)
+    // applied before wo.
+    std::snprintf(name, sizeof(name), "blk.%u.attn_sub_norm.weight", l);
+    lb.attn_sub_norm_f32 = bind_vec_f32(gguf, hp, kernels, name,
+                                         hp.n_heads * hp.eff_v_head_dim(), arena);
 
     if (lb.is_mla) {
         if (hp.q_lora_rank > 0) {
@@ -601,6 +606,9 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
     // rejected an otherwise well-formed hybrid checkpoint over a naming inconsistency.
     std::snprintf(name, sizeof(name), "blk.%u.ffn_norm.weight", l);
     lb.ffn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);
+    // BitNet b1.58: RMSNorm on the FFN activation (width n_ff) applied before w_down.
+    std::snprintf(name, sizeof(name), "blk.%u.ffn_sub_norm.weight", l);
+    lb.ffn_sub_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.n_ff, arena);
     if (!lb.ffn_norm_f32) {
         std::snprintf(name, sizeof(name), "blk.%u.post_attention_norm.weight", l);
         lb.ffn_norm_f32 = bind_vec_f32(gguf, hp, kernels, name, hp.d_model, arena);

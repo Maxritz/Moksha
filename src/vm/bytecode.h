@@ -53,6 +53,10 @@ struct LayerBindings {
     const float*        attn_norm_f32    = nullptr;
     const float*        q_norm_f32       = nullptr; // Per-head Q RMSNorm (Qwen3 / Qwen 3.8 Flash / GLM-5 / FLINT)
     const float*        k_norm_f32       = nullptr; // Per-head K RMSNorm
+    // BitNet b1.58 sub-layer RMSNorms (width ao_dim / n_ff). Applied after the
+    // attention read-out (before wo) and after the FFN activation (before w_down).
+    const float*        attn_sub_norm_f32 = nullptr;
+    const float*        ffn_sub_norm_f32  = nullptr;
 
     // Standard Attention / GDN QKV projections (+ optional Qwen2/Phi linear biases)
     TensorBinding       wq;

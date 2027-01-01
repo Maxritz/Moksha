@@ -2172,6 +2172,10 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
                 attn_out_[i] *= 1.0f / (1.0f + std::exp(-z_gate_buf_[i]));
             }
         }
+        // BitNet b1.58: RMSNorm over the attention read-out before wo.
+        if (lb.attn_sub_norm_f32) {
+            block_norm_fn()(attn_out_, attn_out_, lb.attn_sub_norm_f32, ao_dim, hp_.rms_eps);
+        }
     }
 
     const float* x_wo = prepare_act_for_weights(
@@ -2399,6 +2403,12 @@ void MokshaEngine::execute_dense_ffn(uint32_t layer, uint32_t seq_pos, bool is_p
         pool_.parallel_for_tiles(n_panels, ufn, &uctx);
     } else {
         parallel_fused_gate_up(lb.w_gate, lb.w_up, act, x_up, act_q8k_, act_q80_, ffn_gate_);
+    }
+
+    // BitNet b1.58: RMSNorm over the FFN activation before w_down. Applied after
+    // the activation so zero panels stay zero (ARD exact-zero still sees them).
+    if (lb.ffn_sub_norm_f32) {
+        block_norm_fn()(ffn_gate_, ffn_gate_, lb.ffn_sub_norm_f32, n_ff, hp_.rms_eps);
     }
 
     if (eff_ard == MOKSHA_ARD_CERT_FROBENIUS && ard_capable && !lb.w_down.hadamard_fwd) {
@@ -3009,7 +3019,11 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                     uint64_t       zmasks[kMaxSpecBatch] = {};
 
                     for (uint32_t b = 0; b < B; ++b) {
-                        const float* mid_b = pf_ffn_gate_ + static_cast<size_t>(b) * n_ff;
+                        float* mid_b = pf_ffn_gate_ + static_cast<size_t>(b) * n_ff;
+                        // BitNet b1.58: RMSNorm over the FFN activation before w_down.
+                        if (eff_lb.ffn_sub_norm_f32) {
+                            block_norm_fn()(mid_b, mid_b, eff_lb.ffn_sub_norm_f32, n_ff, hp_.rms_eps);
+                        }
                         if (ff_q8k && (need_dn_q8k || (use_skip && !need_dn_q80))) {
                             kernels_.quantize_q8_K(mid_b, pf_q8k_ + static_cast<size_t>(b) * ff_q8k,
                                                    n_ff, use_skip ? &zmasks[b] : nullptr, nullptr);
@@ -3428,6 +3442,10 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                         aob[i] *= 1.0f / (1.0f + std::exp(-z[i]));
                     }
                 }
+                // BitNet b1.58: RMSNorm over the attention read-out before wo.
+                if (lb.attn_sub_norm_f32) {
+                    block_norm_fn()(aob, aob, lb.attn_sub_norm_f32, ao_dim, hp_.rms_eps);
+                }
             }
 
             const bool need_wo_q8k = ggml_uses_q8_K(lb.wo.type);
@@ -3549,6 +3567,10 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 { PHASE_BEGIN(pf_ffn_midq_ns);
                 for (uint32_t b = 0; b < B; ++b) {
                     float* mid_b = pf_ffn_gate_ + static_cast<size_t>(b) * n_ff;
+                    // BitNet b1.58: RMSNorm over the FFN activation before w_down.
+                    if (eff_lb.ffn_sub_norm_f32) {
+                        block_norm_fn()(mid_b, mid_b, eff_lb.ffn_sub_norm_f32, n_ff, hp_.rms_eps);
+                    }
                     if (eff_lb.w_down.hadamard_fwd && hp_.hadamard.enabled) {
                         prism_fwht_forward(mid_b, had_buf_, n_ff, hp_.hadamard.block_size,
                                            hp_.hadamard.find_signs(n_ff));
@@ -4538,7 +4560,11 @@ uint32_t MokshaEngine::batch_decode_step(const int32_t* tokens_per_slot,
                                       (n_ff % QK_K == 0) && ((n_ff / 256) <= 64);
                 uint64_t zmasks[kMaxSpecBatch] = {};
                 for (uint32_t sl = 0; sl < W; ++sl) {
-                    const float* mid = pf_ffn_gate_ + static_cast<size_t>(sl) * n_ff;
+                    float* mid = pf_ffn_gate_ + static_cast<size_t>(sl) * n_ff;
+                    // BitNet b1.58: RMSNorm over the FFN activation before w_down.
+                    if (eff.ffn_sub_norm_f32) {
+                        block_norm_fn()(mid, mid, eff.ffn_sub_norm_f32, n_ff, hp_.rms_eps);
+                    }
                     if (ff_q8k && (need_dn_q8k || (use_skip && !need_dn_q80))) {
                         kernels_.quantize_q8_K(mid, pf_q8k_ + static_cast<size_t>(sl) * ff_q8k, n_ff,
                                                use_skip ? &zmasks[sl] : nullptr, nullptr);

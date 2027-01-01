@@ -1,5 +1,6 @@
 #include "src/gguf/arch_registry.h"
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace moksha {
@@ -366,6 +367,17 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->rope_neox = true;  // "pairs of head values are offset by n_rot/2" (llama-model.cpp)
     } else if (str_eq(arch, "llama") || str_eq(arch, "mistral")) {
         out_hp->family = ArchFamily::LLAMA_DENSE;
+    } else if (str_eq(arch, "bitnet")) {
+        // BitNet b1.58 2B-4T: a dense Llama-like stack (GQA, RMSNorm) with
+        // two extra per-layer RMSNorms -- attn_sub_norm applied to the
+        // attention output before wo, ffn_sub_norm applied to the FFN
+        // activation before ffn_down. Activation from
+        // <arch>.hidden_activation ("relu2" in the published file). No
+        // sliding window, no MoE.
+        // llama.cpp's llama_model_rope_type() lists LLM_ARCH_BITNET in the
+        // NEOX group ("the pairs of head values are offset by n_rot/2").
+        out_hp->family    = ArchFamily::BITNET;
+        out_hp->rope_neox = true;
     } else if (str_eq(arch, "mixtral")) {
         // Named explicitly. It used to be reached only via the fallthrough below, which
         // meant any unrecognised architecture was silently given Mixtral's layout.
@@ -689,6 +701,23 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         if (act_id == 1) out_hp->act_kind = ActKind::RELU2;
         else if (act_id == 2) out_hp->act_kind = ActKind::GELU;
         else if (act_id == 3) out_hp->act_kind = ActKind::SWIGLU_OAI;
+    }
+    // String activation name written by some converters (BitNet: "relu2").
+    // A model with an explicit ffn_gate uses the GATED form of squared ReLU
+    // (relu(gate)^2 * up); without a gate it is the up-only RELU2.
+    make_key(key, sizeof(key), arch, "hidden_activation");
+    {
+        GgufStrView ha_sv{};
+        if (gguf.get_str(key, &ha_sv) && ha_sv.ptr) {
+            if (ha_sv.len == 5 && std::memcmp(ha_sv.ptr, "relu2", 5) == 0) {
+                out_hp->act_kind = layer_tensor_exists(gguf, 0, "ffn_gate.weight")
+                                        ? ActKind::RELU2_GATED : ActKind::RELU2;
+            } else if (ha_sv.len == 4 && std::memcmp(ha_sv.ptr, "silu", 4) == 0) {
+                out_hp->act_kind = ActKind::SWIGLU;
+            } else if (ha_sv.len == 4 && std::memcmp(ha_sv.ptr, "gelu", 4) == 0) {
+                out_hp->act_kind = ActKind::GELU;
+            }
+        }
     }
 
     // Norms, RoPE, SWA, iRoPE

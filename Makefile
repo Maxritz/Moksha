@@ -169,7 +169,8 @@ TESTS := \
 	$(BIN_DIR)/test_gateAL_qwen_family \
 	$(BIN_DIR)/test_gateAM_qwen_fused_layout \
 	$(BIN_DIR)/test_gateAN_tensor_accounting \
-	$(BIN_DIR)/test_gateAO_vulkan_struct_constants
+	$(BIN_DIR)/test_gateAO_vulkan_struct_constants \
+	$(BIN_DIR)/test_gate_bitnet
 
 # Job count for recursive builds. nproc on Linux, sysctl on macOS, 4 as a floor.
 NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -336,6 +337,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateAM_qwen_fused_layout
 	$(BIN_DIR)/test_gateAN_tensor_accounting
 	$(BIN_DIR)/test_gateAO_vulkan_struct_constants
+	$(BIN_DIR)/test_gate_bitnet
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh

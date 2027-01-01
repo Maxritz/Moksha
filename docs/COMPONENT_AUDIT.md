@@ -980,3 +980,53 @@ Verified on Windows:
 - Qwen3.5-9B greedy still identical to llama.cpp.
 - ctest 46/46, gateA PASS, selfcheck ALL PASS, test_iq PASS,
   test_pf_math PASS, test_prefill_tile PASS bitwise.
+
+### 14.22 BitNet b1.58 architecture support (2027-01-01)
+
+`E:\bitnet-b1.58-2B-4T-TQ2_0.gguf` used to be refused with
+"architecture 'bitnet' is not implemented by this engine". Added support:
+
+- `src/gguf/arch_registry.h/.cpp`: `ArchFamily::BITNET = 21`;
+  `str_eq(arch, "bitnet")` -> family BITNET, `rope_neox = true` (llama.cpp's
+  `llama_model_rope_type` lists `LLM_ARCH_BITNET` in the NEOX group). Parse
+  <arch>.hidden_activation string: "relu2" -> ActKind::RELU2_GATED (a model
+  with an ffn_gate; else up-only RELU2), "silu" -> SWIGLU, "gelu" -> GELU.
+- `src/gguf/arch_registry.h`: new `ActKind::RELU2_GATED = 4`, implemented in
+  the scalar and AVX2 `act_fused` kernels: relu(gate)^2 * up. This is the
+  BitNet b1.58 FFN: the official config.json says "hidden_act": "relu2"
+  (microsoft/BitNet-b1.58-2B-4T). Note llama.cpp's bitnet.cpp hardcodes
+  LLM_FFN_SILU (known upstream issue "runs FFN with SiLU instead of relu2 -
+  wrong logits on every backend"), so Moksha honours the GGUF metadata and
+  does NOT match llama.cpp's bitnet logits; with a forced-SwiGLU probe it
+  matched llama.cpp at cos 0.99996 after the RoPE fix, which confirms every
+  other part of the stack.
+- `src/vm/bytecode.h/.cpp`, `src/vm/binding_spec.h/.cpp`: new LayerBindings
+  pointers `attn_sub_norm_f32` (width n_heads*eff_v_head_dim) and
+  `ffn_sub_norm_f32` (width n_ff); tensors `blk.N.attn_sub_norm.weight`,
+  `blk.N.ffn_sub_norm.weight`; TensorRole::ATTN_SUB_NORM / FFN_SUB_NORM;
+  declared REQUIRED for BITNET and OPTIONAL elsewhere.
+- `src/vm/engine.cpp`: apply attn_sub_norm to attn_out_ before wo in the
+  single-token path and in the batched prefill path; apply ffn_sub_norm to the
+  FFN activation before w_down in execute_dense_ffn, run_prefill_chunk_batched,
+  forward_verify_batch_internal and batch_decode_step.
+- `tools/moksha_describe.cpp`: family_name BITNET.
+
+Verification on Windows (5600X, 12T):
+- moksha_open on bitnet: 30 layers, 2560 d_model, 20 heads / 5 kv, head_dim
+  128, 128256 vocab, 94.36 MiB KV @ 4096 ctx.
+- Output: "The capital of France is Paris. Paris is a city that is known for
+  its rich history, culture, and architecture..." (greedy, seed 42).
+- Batched prefill vs single-token prefill parity on the real model: 6 tokens
+  cos=1.0000000 max_err=0.000e+00; 79 tokens cos=1.0000000 max_err=0; 114
+  tokens (multi-chunk, exercises the packed4 attention tile at base_pos>=64)
+  cos=1.0000000 max_err=0.000e+00.
+- Layer-0 trace vs llama.cpp (token 760): attn_norm l2 0.88002916 both;
+  attn_out (after attn_sub_norm + wo) l2 22.88961287 vs 22.88961301;
+  ffn_norm l2 64.78083826 vs 64.78084366.
+- New test `tests/test_gate_bitnet.cpp` (Gate BN, 29 checks): RELU2_GATED exact
+  formula + backend agreement + distinct from RELU2/SWIGLU; hparams family/rope/
+  activation; tensor contract requires sub-norms for bitnet and refuses a file
+  without them; batched vs single-token prefill bit-identical (40-token prompt);
+  sub-norm gains change logits (not ignored).
+- Full suite: ctest 47/47 passed, gateA PASS, selfcheck ALL PASS, test_iq PASS;
+  s1-mini hash unchanged (D0DC4721...).

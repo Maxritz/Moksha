@@ -167,6 +167,8 @@ const char* role_name(TensorRole role) noexcept {
         case TensorRole::GDN_A_LOG:         return "GDN state decay (A_log)";
         case TensorRole::GDN_DT_BIAS:       return "GDN timestep bias";
         case TensorRole::GDN_NORM:          return "GDN output norm";
+        case TensorRole::ATTN_SUB_NORM:     return "attention sub-norm (BitNet)";
+        case TensorRole::FFN_SUB_NORM:      return "FFN sub-norm (BitNet)";
         default:                            return "tensor";
     }
 }
@@ -284,6 +286,15 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
         // Promoting this back to REQUIRED rejects files the publisher shipped complete.
         ladd("attn_norm.weight", TensorRole::ATTN_NORM, Severity::OPTIONAL, dm, 1);
         ladd("ffn_norm.weight", TensorRole::FFN_NORM, Severity::OPTIONAL, dm, 1);
+        // BitNet b1.58 sub-layer RMSNorms. Required for the BITNET family (the
+        // forward pass multiplies by them on every token); OPTIONAL elsewhere so
+        // absence stays silent for every other architecture.
+        {
+            const Severity sub_sev = (hp.family == ArchFamily::BITNET)
+                                       ? Severity::REQUIRED : Severity::OPTIONAL;
+            ladd("attn_sub_norm.weight", TensorRole::ATTN_SUB_NORM, sub_sev, ao_dim, 1);
+            ladd("ffn_sub_norm.weight", TensorRole::FFN_SUB_NORM, sub_sev, hp.n_ff, 1);
+        }
 
         if (is_mla) {
             if (hp.q_lora_rank > 0) {

@@ -69,6 +69,8 @@ enum class TensorRole : uint8_t {
     GDN_A_LOG,
     GDN_DT_BIAS,
     GDN_NORM,
+    ATTN_SUB_NORM, // BitNet b1.58 RMSNorm after attention, before wo
+    FFN_SUB_NORM,  // BitNet b1.58 RMSNorm after FFN activation, before down
 };
 
 // How hard a missing or misshapen tensor is.
