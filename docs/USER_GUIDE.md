@@ -233,7 +233,7 @@ Anything `llama.cpp` can quantize, Moksha can stream. Supported tensor formats (
 `F32`, `F16`, `BF16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `IQ4_NL`, `IQ4_XS`, `Q2_K`, `Q3_K`,
 `Q4_K`, `Q5_K`, `Q6_K`, `TQ1_0`, `TQ2_0`, and PrismML Bonsai `Q1_0`, `PQ1_0`, `Q2_0`, `PQ2_0`,
 `PTQ1_0`. Architectures: Qwen 2/3/3-MoE/3.5/3.5-MoE/3.8-Flash/Next, BitNet b1.58,
-DeepSeek V2/V3/V4/V4.1/R1,
+Phi-3/Phi-4-mini, DeepSeek V2/V3/V4/V4.1/R1,
 Kimi-K2, GLM-4.5/5, MiniMax-M1/M2, GPT-OSS, Step-3.5-Flash, Dots.llm1, Nemotron-H, Llama-3/4,
 Gemma 2/3/4, FLINT MoE, Mixtral, OLMoE, and hybrid GDN/SWA variants of the above.
 
@@ -1841,3 +1841,11 @@ In order of size:
 3. Then logit-level comparison against the reference on a fixed token sequence.
 
 Step 1 is the gate. Without it step 2 produces unverifiable code.
+
+Phi-3 / Phi-4-mini models (`general.architecture = phi3`) run directly, including
+the 128k LongRoPE variants (fused `attn_qkv` and `ffn_up = [gate|up]` are split at
+open; `rope_factors_short/long.weight` are applied automatically):
+
+```powershell
+.\build-win\bin\moksha.exe --model E:\phi-3-mini-128k-instruct-iq2_xxs-imat.gguf --prompt "The capital of France is" --max-tokens 32 --threads 12 --no-spec
+```

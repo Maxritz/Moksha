@@ -413,10 +413,11 @@ bool enumerate_binding_requirements(const GgufReader& gguf, const ModelHParams& 
             // defaulted. stream_dense_ffn changes only WHERE the bytes come from, not
             // whether the tensor must exist, so the requirement is identical either
             // way -- this check never reads tensor bytes.
-            if (hp.act_kind != ActKind::RELU2) {
+            if (hp.act_kind != ActKind::RELU2 && !hp.ffn_up_fused_gate_up) {
                 ladd("ffn_gate.weight", TensorRole::FFN_GATE, Severity::REQUIRED, dm, hp.n_ff);
             }
-            ladd("ffn_up.weight", TensorRole::FFN_UP, Severity::REQUIRED, dm, hp.n_ff);
+            ladd("ffn_up.weight", TensorRole::FFN_UP, Severity::REQUIRED, dm,
+                 hp.ffn_up_fused_gate_up ? (2u * hp.n_ff) : hp.n_ff);
             ladd("ffn_down.weight", TensorRole::FFN_DOWN, Severity::REQUIRED, hp.n_ff, dm);
         }
         (void)stream_dense_ffn;

@@ -526,6 +526,14 @@ struct SynthModelSpec {
     bool        bitnet_sub_norms   = false;
     // All-ones sub-norm gains instead of the deterministic 1+-0.1 gains (BN5 negative).
     bool        bitnet_sub_norm_unit = false;
+    // Phi-3 layout: ffn_up = [gate | up] stacked (2*n_ff rows) and no ffn_gate tensor.
+    // With fused_qkv_layout the layer also has a single attn_qkv.weight = [q|k|v].
+    bool        fused_ffn_up       = false;
+    // Phi-3 128k LongRoPE metadata: writes rope.scaling.original_context_length,
+    // rope.scaling.attn_factor and the rope_factors_short/long.weight tensors.
+    bool        phi3_rope_scaling  = false;
+    uint32_t    phi3_rope_orig_ctx = 4096u;
+    float       phi3_rope_attn_factor = 1.190238118171692f;
 
     // Test-only: extra tensors that are NOT part of any contract, written on top of a
     // complete, loadable model. They model the real case Gate AN exists for -- a newer
@@ -622,6 +630,10 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     if (s.n_dense_layers > 0) b.add_kv_u32(k("leading_dense_block_count"), s.n_dense_layers);
     if (s.relu2_ffn) b.add_kv_str("moksha.activation", "relu2");
     if (s.bitnet_sub_norms) b.add_kv_str(k("hidden_activation"), "relu2");
+    if (s.phi3_rope_scaling) {
+        b.add_kv_u32(k("rope.scaling.original_context_length"), s.phi3_rope_orig_ctx);
+        b.add_kv_f32(k("rope.scaling.attn_factor"), s.phi3_rope_attn_factor);
+    }
     if (s.zc_override >= 0) {
         b.add_kv_u32("moksha.zero_centered_rmsnorm", s.zc_override ? 1u : 0u);
     }
@@ -655,6 +667,17 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     b.add_tensor_1d_f32("output_norm.weight", s.d_model, ones.data());
     fill_deterministic_weights(w, static_cast<size_t>(n_vocab) * s.d_model, 0x1002ULL, 0.10f);
     b.add_tensor_2d("output.weight", s.d_model, n_vocab, s.weight_type, w.data());
+
+    if (s.phi3_rope_scaling) {
+        const uint32_t half_rot = (s.rope_dim > 0 ? s.rope_dim : hd) / 2;
+        std::vector<float> fshort(half_rot, 1.0f), flong(half_rot, 1.0f);
+        for (uint32_t i = 0; i < half_rot; ++i) {
+            fshort[i] = 1.1f + 0.02f * static_cast<float>(i);
+            flong[i]  = 1.07f + 0.5f * static_cast<float>(i);
+        }
+        b.add_tensor_1d_f32("rope_factors_short.weight", half_rot, fshort.data());
+        b.add_tensor_1d_f32("rope_factors_long.weight",  half_rot, flong.data());
+    }
 
     if (s.mtp_block_in_count) {
         // The MTP head as an inline block: eh_proj / enorm / hnorm on block n_layers.
@@ -997,19 +1020,31 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
                                     s.transpose_expert_tensors ? s.n_ff_exp : s.d_model,
                                     s.n_experts, s.expert_type, w.data());
         } else {
-            if (!s.relu2_ffn) {
+            if (!s.relu2_ffn && !s.fused_ffn_up) {
                 std::snprintf(tname, sizeof(tname), "blk.%u.ffn_gate.weight", l);
                 fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x7100ULL + l, 0.08f);
                 b.add_tensor_2d(tname, s.d_model, s.n_ff, s.weight_type, w.data());
             }
-            std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.weight", l);
-            fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x8100ULL + l, 0.08f);
-            if (s.relu2_ffn && s.n_ff >= 512) {
-                for (size_t r = 0; r < 256; ++r) {
-                    for (size_t c = 0; c < s.d_model; ++c) w[r * s.d_model + c] = -0.25f;
+            if (s.fused_ffn_up) {
+                // Phi-3: ffn_up = [gate | up] stacked on rows (2*n_ff).
+                std::vector<float> fw(static_cast<size_t>(2) * s.n_ff * s.d_model);
+                std::vector<float> half_w(static_cast<size_t>(s.n_ff) * s.d_model);
+                fill_deterministic_weights(half_w, half_w.size(), 0x7100ULL + l, 0.08f);
+                std::memcpy(fw.data(), half_w.data(), half_w.size() * sizeof(float));
+                fill_deterministic_weights(half_w, half_w.size(), 0x8100ULL + l, 0.08f);
+                std::memcpy(fw.data() + half_w.size(), half_w.data(), half_w.size() * sizeof(float));
+                std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.weight", l);
+                b.add_tensor_2d(tname, s.d_model, 2 * s.n_ff, s.weight_type, fw.data());
+            } else {
+                std::snprintf(tname, sizeof(tname), "blk.%u.ffn_up.weight", l);
+                fill_deterministic_weights(w, static_cast<size_t>(s.n_ff) * s.d_model, 0x8100ULL + l, 0.08f);
+                if (s.relu2_ffn && s.n_ff >= 512) {
+                    for (size_t r = 0; r < 256; ++r) {
+                        for (size_t c = 0; c < s.d_model; ++c) w[r * s.d_model + c] = -0.25f;
+                    }
                 }
+                b.add_tensor_2d(tname, s.d_model, s.n_ff, s.weight_type, w.data());
             }
-            b.add_tensor_2d(tname, s.d_model, s.n_ff, s.weight_type, w.data());
 
             std::snprintf(tname, sizeof(tname), "blk.%u.ffn_down.weight", l);
             fill_deterministic_weights(w, static_cast<size_t>(s.d_model) * s.n_ff, 0x9100ULL + l, 0.08f);

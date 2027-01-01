@@ -378,6 +378,16 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         // NEOX group ("the pairs of head values are offset by n_rot/2").
         out_hp->family    = ArchFamily::BITNET;
         out_hp->rope_neox = true;
+    } else if (str_eq(arch, "phi3")) {
+        // Phi-3 mini / 3.5 / Phi-4-mini: dense Llama-like stack with fused
+        // [q|k|v] attn_qkv and fused [gate|up] ffn_up (2*n_ff rows).
+        // llama.cpp classifies LLM_ARCH_PHI3 as NEOX RoPE and disables Phi's
+        // declared sliding window (PR #13676). LongRoPE frequency factors
+        // (rope_factors_short/long.weight) are applied by the engine when
+        // present.
+        out_hp->family              = ArchFamily::PHI3;
+        out_hp->rope_neox           = true;
+        out_hp->ffn_up_fused_gate_up = true;
     } else if (str_eq(arch, "mixtral")) {
         // Named explicitly. It used to be reached only via the fallthrough below, which
         // meant any unrecognised architecture was silently given Mixtral's layout.
@@ -737,9 +747,21 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     if (gguf.get_f32(key, &rope_fscale) && rope_fscale > 0.0f) {
         out_hp->rope_freq_scale = rope_fscale;
     }
+    // LongRoPE (Phi-3 128k): attn_factor scales cos/sin (mscale);
+    // original_context_length selects short vs long frequency factors.
+    make_key(key, sizeof(key), arch, "rope.scaling.attn_factor");
+    out_hp->rope_attn_factor = get_f32_or(gguf, key, out_hp->rope_attn_factor);
+    make_key(key, sizeof(key), arch, "rope.scaling.original_context_length");
+    out_hp->rope_orig_ctx = get_u32_or(gguf, key, out_hp->rope_orig_ctx);
 
     make_key(key, sizeof(key), arch, "attention.sliding_window");
     out_hp->swa_window = get_u32_or(gguf, key, out_hp->swa_window);
+    if (out_hp->family == ArchFamily::PHI3) {
+        // llama.cpp disables Phi's sliding window (PR #13676); the phi3 files
+        // declare a window equal to context_length, which is just full
+        // attention, but leaving it set would also disable the packed tile path.
+        out_hp->swa_window = 0;
+    }
 
     make_key(key, sizeof(key), arch, "no_rope_interval");
     out_hp->no_rope_stride = get_u32_or(gguf, key, out_hp->no_rope_stride);

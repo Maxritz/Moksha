@@ -356,6 +356,17 @@ private:
                    ? (kernels_.rmsnorm_zc ? kernels_.rmsnorm_zc : kernels_.rmsnorm)
                    : kernels_.rmsnorm;
     }
+    // Optional LongRoPE frequency factors (Phi-3 128k) for the configured
+    // context width: short factors when max_seq_len <= original_context_length,
+    // long factors above it (matches llama.cpp get_rope_factors). Null when the
+    // model carries none.
+    const float* active_rope_factors() const noexcept {
+        if (!bindings_.rope_factors_short && !bindings_.rope_factors_long) return nullptr;
+        if (hp_.rope_orig_ctx > 0 && kv_.max_seq_len() > hp_.rope_orig_ctx) {
+            return bindings_.rope_factors_long;
+        }
+        return bindings_.rope_factors_short;
+    }
     GgufReader        gguf_;
     ModelHParams      hp_{};
     Tokenizer         tokenizer_;

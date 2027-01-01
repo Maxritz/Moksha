@@ -1566,28 +1566,36 @@ const KernelTable& get_scalar_kernels() noexcept {
 
 void rope_inplace_scaled(const KernelTable& kt, float* qk, uint32_t n_heads, uint32_t head_dim,
                          uint32_t rope_dim, uint32_t pos, float freq_base, float freq_scale,
-                         bool neox_style) noexcept {
-    if (freq_scale == 1.0f) {
+                         bool neox_style, const float* freq_factors, float attn_factor) noexcept {
+    if (freq_scale == 1.0f && freq_factors == nullptr && attn_factor == 1.0f) {
         kt.rope_inplace(qk, n_heads, head_dim, rope_dim, pos, freq_base, neox_style);
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
     if (kt.rope_inplace == &avx2_rope_inplace) {
-        avx2_rope_inplace_scaled(qk, n_heads, head_dim, rope_dim, pos, freq_base, freq_scale, neox_style);
+        avx2_rope_inplace_scaled(qk, n_heads, head_dim, rope_dim, pos, freq_base, freq_scale,
+                                  neox_style, freq_factors, attn_factor);
         return;
     }
 #endif
     const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
     if (rdim == 0) return;
     const uint32_t half = rdim / 2;
-    const float eff_pos = static_cast<float>(pos) * freq_scale;
+    const float pos_f = static_cast<float>(pos);
+    const float eff_pos = pos_f * freq_scale;
     for (uint32_t h = 0; h < n_heads; ++h) {
         float* v = qk + static_cast<size_t>(h) * head_dim;
         for (uint32_t i = 0; i < half; ++i) {
-            const float freq  = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rdim));
-            const float angle = eff_pos * freq;
-            const float c     = std::cos(angle);
-            const float s     = std::sin(angle);
+            const float freq0 = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rdim));
+            const float angle = freq_factors
+                                     ? (((pos_f * freq0) / freq_factors[i]) * freq_scale)
+                                     : (eff_pos * freq0);
+            float c = std::cos(angle);
+            float s = std::sin(angle);
+            if (attn_factor != 1.0f) {
+                c *= attn_factor;
+                s *= attn_factor;
+            }
             if (neox_style) {
                 const float v0 = v[i];
                 const float v1 = v[i + half];

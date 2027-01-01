@@ -767,7 +767,7 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
             //
             // RELU2 checkpoints are gate-less by architecture; there the requirement is
             // correctly absent rather than waived.
-            if (hp.act_kind != ActKind::RELU2) {
+            if (hp.act_kind != ActKind::RELU2 && !hp.ffn_up_fused_gate_up) {
                 std::snprintf(name, sizeof(name), "blk.%u.ffn_gate.weight", l);
                 if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_gate)) {
                     if (err_buf && err_cap) {
@@ -777,7 +777,26 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
                 }
             }
             std::snprintf(name, sizeof(name), "blk.%u.ffn_up.weight", l);
-            if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_up)) {
+            if (hp.ffn_up_fused_gate_up) {
+                // Phi-3 stores [gate | up] stacked on rows in ffn_up (2*n_ff rows).
+                // Split into the two views the dense FFN expects: first n_ff rows are
+                // the gate (silu), second n_ff rows are up.
+                TensorBinding fused_up{};
+                if (!bind_resident_tensor(gguf, hp, name, arena, &fused_up)) {
+                    if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
+                    return false;
+                }
+                if (fused_up.rows != 2u * hp.n_ff ||
+                    !split_rows(fused_up, 0u, hp.n_ff, &lb.w_gate) ||
+                    !split_rows(fused_up, hp.n_ff, hp.n_ff, &lb.w_up)) {
+                    if (err_buf && err_cap) {
+                        std::snprintf(err_buf, err_cap,
+                                      "%s has %u rows; expected %u = 2 * feed_forward_length (%u)",
+                                      name, fused_up.rows, 2u * hp.n_ff, hp.n_ff);
+                    }
+                    return false;
+                }
+            } else if (!bind_resident_tensor(gguf, hp, name, arena, &lb.w_up)) {
                 if (err_buf && err_cap) std::snprintf(err_buf, err_cap, "Missing %s", name);
                 return false;
             }
@@ -883,6 +902,13 @@ bool compile_model_bytecode(const GgufReader& gguf, const ModelHParams& hp,
             out_bindings->output_lm_head.hadamard_fwd = true;
         }
     }
+
+    // LongRoPE frequency factors (Phi-3 128k): model-level F32 tensors, absent
+    // on all other models. bind_vec_f32 marks the tensors used for accounting.
+    out_bindings->rope_factors_short =
+        bind_vec_f32(gguf, hp, kernels, "rope_factors_short.weight", 0, arena);
+    out_bindings->rope_factors_long =
+        bind_vec_f32(gguf, hp, kernels, "rope_factors_long.weight", 0, arena);
 
     if (!bind_resident_tensor(gguf, hp, "mtp.proj.weight", arena, &out_bindings->mtp_proj)) {
         (void)bind_resident_tensor(gguf, hp, "mtp_proj.weight", arena, &out_bindings->mtp_proj);

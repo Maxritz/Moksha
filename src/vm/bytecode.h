@@ -152,6 +152,11 @@ struct ModelBindings {
     EmbedRowStream emb_stream;
     const float*   output_norm_f32       = nullptr;
     TensorBinding  output_lm_head;
+    // Optional LongRoPE frequency factors (Phi-3 128k). Model-level tensors
+    // rope_factors_short.weight / rope_factors_long.weight; the engine picks
+    // short when max_seq_len <= hp.rope_orig_ctx else long.
+    const float*   rope_factors_short    = nullptr;
+    const float*   rope_factors_long     = nullptr;
     TensorBinding  mtp_proj;
     const float*   mtp_norm_f32          = nullptr;
     NextNBindings  nextn;

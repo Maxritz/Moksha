@@ -52,7 +52,8 @@ enum class ArchFamily : uint8_t {
     QWEN35          = 18, // Qwen 3.5 Dense Hybrid (3:1 Gated DeltaNet + Full Attention + Bonsai Hadamard + NextN MTP)
     QWEN35_MOE      = 19, // Qwen 3.5 MoE Hybrid (3:1 Gated DeltaNet + Full Attention + Sparse MoE + NextN MTP)
     FALCON_H1       = 20, // Falcon-H1 / parallel attention + Mamba-2 hybrid
-    BITNET           = 21  // BitNet b1.58 (dense Llama-like + attn/ffn sub-norms, relu2)
+    BITNET           = 21, // BitNet b1.58 (dense Llama-like + attn/ffn sub-norms, relu2)
+    PHI3             = 22  // Phi-3 / Phi-4-mini (dense, fused qkv + fused gate/up ffn_up)
 };
 
 enum class LayerAttnKind : uint8_t {
@@ -241,6 +242,13 @@ struct ModelHParams {
     float      rms_eps             = 1e-5f;
     float      rope_freq_base      = 10000.0f;
     float      rope_freq_scale     = 1.0f;
+    // Phi-3 LongRoPE: <arch>.rope.scaling.attn_factor (cos/sin mscale) and
+    // original_context_length (short/long factor threshold). 0 = absent.
+    float      rope_attn_factor    = 1.0f;
+    uint32_t   rope_orig_ctx       = 0;
+    // Phi-3 stores [gate|up] stacked in ffn_up (2*n_ff rows) instead of a
+    // separate ffn_gate tensor.
+    bool       ffn_up_fused_gate_up = false;
     float      router_weight_scale = 1.0f;
     float      swiglu_limit        = 7.0f;
     bool       router_norm_topk    = true;

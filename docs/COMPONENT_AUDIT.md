@@ -178,7 +178,8 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [x] `E:\Qwen2-1.5B-Instruct.IQ1_M.gguf` 5.5 tok/s 4T (IQ1_M end-to-end).
 - [x] `E:\Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` 2.9 tok/s 6T (MoE).
 - [ ] All supported models benchmarked (prefill+decode, same prompt/settings) and recorded.
-- [ ] Unsupported-arch models: phi3/mistral3/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
+- [ ] Unsupported-arch models: mistral3/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
+- [x] phi3 architecture supported (Phi-3-mini-4k/128k, Phi-4-mini): fused attn_qkv + fused ffn_up [gate|up] + LongRoPE factors/attn_factor; see 14.37, Gate P3.
 - [x] bitnet architecture supported (BitNet b1.58-2B-4T TQ2_0 loads and generates; see 14.22, Gate BN).
 
 ## 15. External engine references (loom / hrx-system)
@@ -1504,3 +1505,66 @@ Server throughput measured by the existing section 6:
 
 Verification: test_component_perf exit 0, ctest 50/50, gateA PASS,
 selfcheck ALL PASS, test_iq PASS, s1-mini hash unchanged (D0DC4721...).
+
+### 14.37 Phi-3 / Phi-4-mini architecture support (2027-01-01)
+
+`E:\phi-3-mini-128k-instruct-iq2_xxs-imat.gguf` and `E:\ggml-model-IQ1_S.gguf`
+were refused with "Unsupported model architecture (architecture phi3...)".
+Phi-3 is a dense Llama-like stack with a fused `blk.N.attn_qkv.weight` ([q|k|v],
+already unstacked by the generic non-GDN fused-QKV path) and a fused
+`blk.N.ffn_up.weight` = [gate | up] stacked on rows (2*n_ff rows, no
+`blk.N.ffn_gate.weight`).
+
+Implementation:
+- `src/gguf/arch_registry.h/.cpp`:
+  - `ArchFamily::PHI3 = 22`.
+  - `str_eq(arch, "phi3")` -> family PHI3, `rope_neox = true` (llama.cpp's
+    `llama_model_rope_type` lists `LLM_ARCH_PHI3` in the NEOX group),
+    `ffn_up_fused_gate_up = true`.
+  - `phi3.attention.sliding_window` is ignored (llama.cpp disables Phi SWA,
+    PR #13676; leaving it set would also disable the packed tile fast path).
+  - Reads `phi3.rope.scaling.attn_factor` (mscale) into
+    `ModelHParams::rope_attn_factor` and `phi3.rope.scaling.original_context_length`
+    into `ModelHParams::rope_orig_ctx`.
+- `src/vm/binding_spec.cpp`: for `hp.ffn_up_fused_gate_up`, `ffn_gate.weight` is
+  not required and `ffn_up.weight` is declared with `2 * n_ff` rows.
+- `src/vm/bytecode.h/.cpp`:
+  - `ModelBindings::rope_factors_short/long` bound from the model-level F32
+    tensors `rope_factors_short.weight` / `rope_factors_long.weight` (LongRoPE,
+    Phi-3-128k).
+  - Dense FFN binding splits fused `ffn_up` into `w_gate` (first `n_ff` rows)
+    and `w_up` (next `n_ff` rows) via `split_rows`, matching llama.cpp's
+    `ggml_swiglu` split (first half = silu gate, second half = up).
+- `src/kernels/dispatch.h`, `src/kernels/ref_scalar.cpp`,
+  `src/kernels/x86_avx2_vnni/attn_avx2.cpp`:
+  - `rope_inplace_scaled` takes optional `freq_factors` and `attn_factor`.
+    Plain path (both null/1.0) is unchanged bit-for-bit.
+  - AVX2 path: `angle = ((pos * inv_freq[i]) / freq_factors[i]) * freq_scale`,
+    cos/sin scaled by `attn_factor`; trig cache key includes factors pointer and
+    attn_factor.
+  - Scalar fallback mirrors it and keeps the original expression when factors
+    are absent.
+- `src/vm/engine.h/.cpp`: `active_rope_factors()` selects short factors when
+  `max_seq_len <= rope_orig_ctx`, long otherwise (llama.cpp get_rope_factors);
+  all attention RoPE call sites pass the selected factors and `rope_attn_factor`.
+- `tools/moksha_describe.cpp`: family_name PHI3.
+- Tests: `tests/synthetic_gguf.h` gained `fused_ffn_up` and `phi3_rope_scaling`
+  fixture options; new `tests/test_gate_phi3.cpp` (Gate P3, 22 checks):
+  hparams classification, tensor contract (fused passes / n_ff-row ffn_up
+  refused), batched-vs-single-token prefill bit-identical on synthetic phi3,
+  LongRoPE kernel vs scalar reference, plain rope path bit-identical.
+
+Measured (Windows 5600X, 12T):
+- `E:\phi-3-mini-128k-instruct-iq2_xxs-imat.gguf` (32 layers, 3072 d,
+  32/32 heads, head_dim 96, rope_dim 96): loads and runs.
+  Logits vs llama.cpp on 5 tokens: cos=0.99999313, max_abs_diff=0.63, top1
+  match (278).
+  Greedy 48 tokens identical to llama.cpp for the whole continuation.
+- `E:\ggml-model-IQ1_S.gguf` (1.58 bpw, IQ1_S/IQ2_XXS/Q2_K): loads and runs;
+  top1 logit matches llama.cpp (cos=0.98486 - very low-bit model, numerical
+  drift amplifies).
+- s1-mini 24-tok prompt512 hash unchanged (D0DC4721...); Ternary-Bonsai-2B,
+  BitNet-2B outputs unchanged.
+- ctest 51/51, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
+  Gate BF 4/4, Gate P3 22/22, Gate RR PASS, KV encode parity PASS,
+  test_pf_math PASS, pf_compare verify PASS.

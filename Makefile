@@ -173,7 +173,8 @@ TESTS := \
 	$(BIN_DIR)/test_gate_bitnet \
 	$(BIN_DIR)/test_fast_exp \
 	$(BIN_DIR)/test_kv_encode_parity \
-	$(BIN_DIR)/test_rope_cache
+	$(BIN_DIR)/test_rope_cache \
+	$(BIN_DIR)/test_gate_phi3
 
 # Job count for recursive builds. nproc on Linux, sysctl on macOS, 4 as a floor.
 NPROC ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
@@ -344,6 +345,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_fast_exp
 	$(BIN_DIR)/test_kv_encode_parity
 	$(BIN_DIR)/test_rope_cache
+	$(BIN_DIR)/test_gate_phi3
 	@# T5: mechanical doc-vs-code consistency. Kept in `check` on purpose -- a doc
 	@# claim can only rot silently while nothing runs it.
 	./scripts/check_doc_claims.sh

@@ -91,7 +91,9 @@ void avx2_rmsnorm_zc(float* dst, const float* x, const float* weight, size_t d, 
 void avx2_rope_inplace(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
                        uint32_t pos, float freq_base, bool neox_style) noexcept;
 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
-                              uint32_t pos, float freq_base, float freq_scale, bool neox_style) noexcept;
+                              uint32_t pos, float freq_base, float freq_scale, bool neox_style,
+                              const float* freq_factors = nullptr,
+                              float attn_factor = 1.0f) noexcept;
 void avx2_act_fused(ActKind kind, const float* gate, const float* up, float* out, size_t n,
                     float swiglu_limit = 7.0f) noexcept;
 void avx2_fused_gate_up(const KernelTable& kt, GgmlType gate_t, const void* w_gate,
@@ -123,9 +125,12 @@ void arm_gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_r
                          size_t n_rows, size_t k, const uint64_t* zero_masks) noexcept;
 #endif
 
+// `freq_factors` (optional): per-frequency divisor (LongRoPE, Phi-3 128k);
+// `attn_factor` (optional): cos/sin magnitude scale (mscale).
 void rope_inplace_scaled(const KernelTable& kt, float* qk, uint32_t n_heads, uint32_t head_dim,
                          uint32_t rope_dim, uint32_t pos, float freq_base, float freq_scale,
-                         bool neox_style) noexcept;
+                         bool neox_style, const float* freq_factors = nullptr,
+                         float attn_factor = 1.0f) noexcept;
 
 void gemm_batch_rows(const KernelTable& kt, GgmlType w_type, const void* w_rows,
                      const float* x_f32_batch, size_t x_f32_stride,

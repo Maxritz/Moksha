@@ -2186,9 +2186,11 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
         }
         if (lb.use_rope) {
             rope_inplace_scaled(kernels_, q_buf_, hp_.n_heads, kd, hp_.rope_dim,
-                                seq_pos, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
+                                seq_pos, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox,
+                                active_rope_factors(), hp_.rope_attn_factor);
             rope_inplace_scaled(kernels_, k_buf_, hp_.n_kv_heads, kd, hp_.rope_dim,
-                                seq_pos, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
+                                seq_pos, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox,
+                                active_rope_factors(), hp_.rope_attn_factor);
         }
 
         loop_kv_store(lb.layer_idx, loop_pass_, k_buf_, v_buf_);
@@ -3431,9 +3433,11 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 }
                 if (lb.use_rope) {
                     rope_inplace_scaled(kernels_, qb, hp_.n_heads, kd, hp_.rope_dim,
-                                        base_pos + b, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
+                                        base_pos + b, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox,
+                                        active_rope_factors(), hp_.rope_attn_factor);
                     rope_inplace_scaled(kernels_, kb, hp_.n_kv_heads, kd, hp_.rope_dim,
-                                        base_pos + b, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox);
+                                        base_pos + b, hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox,
+                                        active_rope_factors(), hp_.rope_attn_factor);
                 }
                 if (trace::wants(base_pos + b)) {
                     trace::tensor("q_post_rope", l, qb, hp_.n_heads * kd, base_pos + b);

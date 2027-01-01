@@ -95,13 +95,15 @@ MOKSHA_TARGET_AVX2 void avx2_rmsnorm_zc(float* dst, const float* x, const float*
 
 MOKSHA_TARGET_AVX2 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, uint32_t head_dim,
                                                  uint32_t rope_dim, uint32_t pos, float freq_base,
-                                                 float freq_scale, bool neox_style) noexcept {
+                                                 float freq_scale, bool neox_style,
+                                                 const float* freq_factors,
+                                                 float attn_factor) noexcept {
     const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
     if (rdim == 0) return;
     const uint32_t half = rdim / 2;
     if (half > 512) {
         rope_inplace_scaled(get_scalar_kernels(), qk, n_heads, head_dim, rdim, pos,
-                            freq_base, freq_scale, neox_style);
+                            freq_base, freq_scale, neox_style, freq_factors, attn_factor);
         return;
     }
 
@@ -134,22 +136,42 @@ MOKSHA_TARGET_AVX2 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, ui
         uint32_t rdim       = 0;
         float    freq_base  = 0.0f;
         float    freq_scale = 0.0f;
+        const float* freq_factors = nullptr;
+        float    attn_factor  = 1.0f;
         alignas(32) float cos_tbl[512];
         alignas(32) float sin_tbl[512];
     };
     thread_local RopeTrigEntry tl_trig[64];
     RopeTrigEntry& te = tl_trig[pos & 63u];
     if (te.pos != pos || te.rdim != rdim || te.freq_base != freq_base ||
-        te.freq_scale != freq_scale) {
+        te.freq_scale != freq_scale || te.freq_factors != freq_factors ||
+        te.attn_factor != attn_factor) {
         te.pos        = pos;
         te.rdim       = rdim;
         te.freq_base  = freq_base;
         te.freq_scale = freq_scale;
-        const float eff_pos = static_cast<float>(pos) * freq_scale;
+        te.freq_factors = freq_factors;
+        te.attn_factor  = attn_factor;
+        const float pos_f = static_cast<float>(pos);
+        const float eff_pos = pos_f * freq_scale;
         for (uint32_t i = 0; i < half; ++i) {
-            const float angle = eff_pos * tl_cache.inv_freq[i];
-            te.cos_tbl[i] = std::cos(angle);
-            te.sin_tbl[i] = std::sin(angle);
+            float angle;
+            if (freq_factors) {
+                // LongRoPE (Phi-3 128k): theta_i = (pos * inv_freq[i]) / factor[i],
+                // then apply freq_scale (identical to llama.cpp's rope cache init
+                // for Phi-3 where freq_scale == 1).
+                angle = ((pos_f * tl_cache.inv_freq[i]) / freq_factors[i]) * freq_scale;
+            } else {
+                angle = eff_pos * tl_cache.inv_freq[i];
+            }
+            float c = std::cos(angle);
+            float s = std::sin(angle);
+            if (attn_factor != 1.0f) {
+                c *= attn_factor;
+                s *= attn_factor;
+            }
+            te.cos_tbl[i] = c;
+            te.sin_tbl[i] = s;
         }
     }
     const float* cos_tbl = te.cos_tbl;
