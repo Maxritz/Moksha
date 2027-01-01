@@ -278,8 +278,13 @@ int main(int argc, char** argv) {
             if (!ok) return -1;
             return hp.zero_centered_rmsnorm ? 1 : 0;
         };
-        check(zc_of("qwen35")    == 1, "AM7 qwen35 (what Qwen3.8-27B declares) is zero-centered");
-        check(zc_of("qwen35moe") == 1, "AM7 qwen35moe is zero-centered");
+        // AMENDED: measured converter behaviour (llama.cpp conversion/qwen.py
+        // Qwen3NextModel.modify_tensors adds +1 to every norm.weight except
+        // linear_attn.norm.weight) means qwen35 GGUF files store ordinary
+        // RMSNorm weights; the engine default is OFF and the per-file override
+        // moksha.zero_centered_rmsnorm=1 turns it back on.
+        check(zc_of("qwen35")    == 0, "AM7 qwen35 is NOT zero-centered by default (converter already adds +1)");
+        check(zc_of("qwen35moe") == 0, "AM7 qwen35moe is NOT zero-centered by default");
         check(zc_of("qwen3")     == 0, "AM7 qwen3 is NOT zero-centered (the flag is not ambient)");
         check(zc_of("qwen2")     == 0, "AM7 qwen2 is NOT zero-centered");
         check(zc_of("qwen3next") == 0, "AM7 qwen3next is NOT zero-centered");

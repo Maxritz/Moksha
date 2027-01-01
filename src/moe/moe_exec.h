@@ -26,6 +26,7 @@ struct PhaseTimer {
     uint64_t moe_pf_reduce_ns = 0;
     uint64_t moe_pf_release_ns = 0;
     uint32_t count        = 0;
+    uint32_t moe_pf_grouped = 0;
     uint32_t pf_count     = 0;
 };
 
@@ -45,6 +46,8 @@ struct MoeWorkspace {
     float*      exp_down;    // [max_batch_or_topk * d_model]
     block_q8_K* x_q8k;       // [max_batch * (d_model / 256)]
     block_q8_0* x_q80;       // [max_batch * (d_model / 32)]
+    block_q8_K* gather_k=nullptr; // optional borrowed prefill scratch
+    block_q8_0* gather_0=nullptr;
 };
 
 // ============================================================================

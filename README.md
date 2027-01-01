@@ -1,3 +1,5 @@
+See [CROSS_MODEL.md](CROSS_MODEL.md) for the R3 Windows checks and [RESULTS.md](RESULTS.md) for measured CPU prefill results.
+
 # Moksha (`v1.6.0`)
 
 **Moksha** is a clean-sheet, demoscene-optimized **Orthodox C++20 (`-fno-exceptions -fno-rtti`)** GGUF inference engine built from scratch for disk-streamed Mixture-of-Experts (MoE) and Dense/Hybrid LLMs on **<16 GB RAM laptops** and **<12 GB RAM mobile phones** across **Linux, Windows, and Android** — with **zero Python**, **zero third-party runtime dependencies**, and **strictly zero `AVX-512` / `AMX` instructions**. The **engine** performs **zero heap allocations after `moksha_open()`**; the HTTP server is a heap-using *caller* of that engine and allocates per request (disclosed in [`docs/SERVER.md` §1](docs/SERVER.md#1-what-is-guaranteed)).

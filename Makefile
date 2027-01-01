@@ -44,6 +44,7 @@ CORE_SRCS := \
 	src/tokenizer/eval_corpus.cpp \
 	src/tokenizer/sampler.cpp \
 	src/kernels/quant_act.cpp \
+	src/kernels/iq_quantize.cpp \
 	src/kernels/ref_scalar.cpp \
 	src/kernels/dispatch.cpp \
 	src/kernels/vulkan/vk_loader.cpp \
@@ -148,6 +149,7 @@ TESTS := \
 	$(BIN_DIR)/test_gateS_checkpoint_contract \
 	$(BIN_DIR)/test_gateT_forward_eviction \
 	$(BIN_DIR)/test_gateU_per_head_kv \
+	$(BIN_DIR)/test_prefill_tile \
 	$(BIN_DIR)/test_gateV_loop_placement \
 	$(BIN_DIR)/test_gateW_transition_prediction \
 	$(BIN_DIR)/test_gateX_kv_axis \
@@ -313,6 +315,7 @@ check: $(TOOLS) $(TESTS)
 	$(BIN_DIR)/test_gateS_checkpoint_contract
 	$(BIN_DIR)/test_gateT_forward_eviction
 	$(BIN_DIR)/test_gateU_per_head_kv
+	$(BIN_DIR)/test_prefill_tile
 	$(BIN_DIR)/test_gateV_loop_placement
 	$(BIN_DIR)/test_gateW_transition_prediction
 	$(BIN_DIR)/test_gateX_kv_axis
@@ -355,3 +358,7 @@ check-asan:
 
 clean:
 	rm -rf build build-asan
+
+$(BIN_DIR)/pf_compare $(BIN_DIR)/pf_fixture $(BIN_DIR)/pf_matrix $(BIN_DIR)/test_pf_math: $(BIN_DIR)/%: tests/%.cpp $(LIB_MOKSHA)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $< $(LIB_MOKSHA) $(LDFLAGS) -o $@

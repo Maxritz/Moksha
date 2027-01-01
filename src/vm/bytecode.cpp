@@ -110,11 +110,14 @@ bool split_rows(const TensorBinding& src, uint32_t first_row, uint32_t n_rows,
     if (row_bytes == 0) return false;
     v.ptr  = static_cast<const uint8_t*>(src.ptr) + static_cast<size_t>(first_row) * row_bytes;
     v.rows = n_rows;
-    // A row-range view is a plain matrix: the per-tensor Hadamard/permutation metadata
-    // belongs to the whole fused tensor, not to one half, and applying it twice (once on
-    // each half) is not the transform the checkpoint describes.
-    v.hadamard_fwd  = false;
-    v.gdn_v_grouped = false;
+    // Row-range views keep the parent tensor's Hadamard/permutation metadata.
+    // The metadata describes how the tensor's rows were rotated at conversion;
+    // a view of those rows was rotated identically, so clearing it made the
+    // engine feed an UNROTATED input to a rotated weight (caught by Gate E:
+    // qwen35 fused attn_qkv with prism.hadamard on the whole tensor).
+    // gdn_v_grouped is name-specific (ssm_out.weight only) and stays as src's.
+    v.hadamard_fwd  = src.hadamard_fwd;
+    v.gdn_v_grouped = src.gdn_v_grouped;
     *out = v;
     return true;
 }
@@ -350,11 +353,19 @@ bool compile_single_layer(uint32_t l, bool force_full_attn, bool stream_dense_ff
                                             : hp.n_kv_heads * hp.eff_v_head_dim();
             const uint32_t base = nq + nk + nv;
             if (qkv_fused.rows == base || (lb.is_gdn && qkv_fused.rows > base)) {
-                // >base on a GDN layer means the tail is z (qkvz written as attn_qkv);
-                // ==base means the gate is separate or absent. Either way q/k/v are the
-                // first `base` rows and the tail is not ours to guess at here.
-                if (split_rows(qkv_fused, 0, nq, &lb.ssm_in)) {
-                    // leave the tail to the z logic below, which reads ssm_in's rows.
+                // q/k/v are the first `base` rows (the GDN forward pass reads q at
+                // row 0, k at g_qdim, v at g_qdim+g_kdim from ssm_in's output).
+                // Slicing to `nq` alone would hand the forward pass a Q-only
+                // matrix and leave K/V reading stale scratch -- qwen35 files that
+                // keep q|k|v in attn_qkv generated garbage text that way.
+                if (qkv_fused.rows == base) {
+                    split_rows(qkv_fused, 0, base, &lb.ssm_in);
+                } else {
+                    // Tail beyond base is z (qkvz written as attn_qkv): keep the
+                    // whole matrix so the qkvz z logic can read the tail.
+                    lb.ssm_in             = qkv_fused;
+                    lb.ssm_in_is_qkv_only = false;
+                    lb.ssm_in_has_z_inside = true;
                 }
             }
             if (!lb.ssm_in.ptr) lb.ssm_in = qkv_fused;

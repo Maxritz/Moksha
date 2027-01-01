@@ -299,6 +299,7 @@ foreach(t
     test_gateS_checkpoint_contract
     test_gateT_forward_eviction
     test_gateU_per_head_kv
+    test_prefill_tile
     test_gateV_loop_placement
     test_gateW_transition_prediction
     test_gateX_kv_axis
@@ -338,3 +339,9 @@ foreach(t
     add_test(NAME ${t} COMMAND ${t} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 endforeach()
 
+
+# Verification and synthetic model generation for the prefill comparison.
+foreach(pf_tool pf_compare pf_fixture pf_matrix test_pf_math)
+    add_executable(${pf_tool} EXCLUDE_FROM_ALL tests/${pf_tool}.cpp)
+    target_link_libraries(${pf_tool} PRIVATE moksha_lib)
+endforeach()

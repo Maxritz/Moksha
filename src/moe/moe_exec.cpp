@@ -1,11 +1,12 @@
 #include "src/moe/moe_exec.h"
 #include "src/pal/pal.h"
 #include <cstring>
+#include <cstdlib>
 
 namespace moksha {
 
 // ---- Phase timing accumulator (debug instrumentation) ----
-static PhaseTimer g_phase = {};
+static thread_local PhaseTimer g_phase = {};
 
 // Expose the phase timing for engine.cpp to print
 PhaseTimer& moe_phase_timing() noexcept { return g_phase; }
@@ -507,6 +508,34 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
         for (uint32_t m_base = 0; m_base < m_cnt; m_base += 16) {
             const uint32_t mb = (m_cnt - m_base > 16) ? 16u : (m_cnt - m_base);
 
+            // Gather only selected activations into engine-owned scratch,
+            // which is dead after the shared branch. Preserve token order
+            // and leave the original expert acquisition and reduction intact.
+            // Default ON: hash-identical on Tiny-Moe and the pf_matrix MoE
+            // fixtures. MOKSHA_PF_ROUTED=0 or MOKSHA_NO_PF_ROUTED=1 disables.
+            const char* flag=std::getenv("MOKSHA_PF_ROUTED");
+            const char* no_flag=std::getenv("MOKSHA_NO_PF_ROUTED");
+            const bool routed_on=!(flag && *flag=='0') && !(no_flag && *no_flag!='0');
+            const bool use_k=ggml_uses_q8_K(ep.up_type);
+            const bool use_0=ggml_uses_q8_0(ep.up_type);
+            const bool grouped=routed_on && mb>=4 && ep.gate &&
+                ep.gate_type==ep.up_type && hp.act_kind!=ActKind::RELU2 &&
+                ws.exp_up && ws.gather_k && ws.gather_0 && d_mod%256==0 &&
+                (use_k || use_0);
+            uint64_t gathered_masks[16]{};
+            if(grouped) {
+                for(unsigned m=0;m<mb;++m){
+                    const auto t=matched_toks[m_base+m];
+                    gathered_masks[m]=x_zmasks[t];
+                    if(use_k) std::memcpy(ws.gather_k+size_t(m)*x_q8k_stride,
+                        ws.x_q8k+size_t(t)*x_q8k_stride,x_q8k_stride*sizeof(block_q8_K));
+                    if(use_0) std::memcpy(ws.gather_0+size_t(m)*x_q80_stride,
+                        ws.x_q80+size_t(t)*x_q80_stride,x_q80_stride*sizeof(block_q8_0));
+                    // Also supply the float input for reference/fallback kernels.
+                    std::memcpy(ws.exp_down+size_t(m)*d_mod,x_norm_batch+size_t(t)*d_mod,d_mod*sizeof(float));
+                }
+                ++g_phase.moe_pf_grouped;
+            }
             struct BatchExpUpCtx {
                 const ModelHParams* hp;
                 const KernelTable*  kernels;
@@ -520,10 +549,12 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                 uint32_t            x_q8k_stride;
                 uint32_t            x_q80_stride;
                 float*              exp_mid;
+                float*              up_tmp;
             };
             BatchExpUpCtx uctx{&hp, &kernels, ep, matched_toks + m_base, mb,
-                               x_norm_batch, ws.x_q8k, ws.x_q80, x_zmasks,
-                               x_q8k_stride, x_q80_stride, ws.exp_mid};
+                               grouped?ws.exp_down:x_norm_batch, grouped?ws.gather_k:ws.x_q8k,
+                               grouped?ws.gather_0:ws.x_q80, grouped?gathered_masks:x_zmasks,
+                               x_q8k_stride, x_q80_stride, ws.exp_mid, grouped?ws.exp_up:nullptr};
 
             auto up_fn = [](uint32_t tile_idx, uint32_t /*tid*/, void* raw) noexcept {
                 auto* c = static_cast<BatchExpUpCtx*>(raw);
@@ -540,6 +571,18 @@ void execute_moe_prefill_layer_major(uint32_t layer, uint32_t n_tokens,
                                                static_cast<size_t>(r0) * ggml_row_bytes(c->ep.gate_type, d_m))
                                             : nullptr;
 
+                if(c->up_tmp) {
+                    gemm_batch_rows(*c->kernels,c->ep.up_type,up_sub,c->x_norm_batch,d_m,
+                        c->x_q8k,c->x_q80,c->up_tmp+r0,n_ff,c->mb,nr,d_m,c->x_zmasks);
+                    gemm_batch_rows(*c->kernels,c->ep.gate_type,gate_sub,c->x_norm_batch,d_m,
+                        c->x_q8k,c->x_q80,c->exp_mid+r0,n_ff,c->mb,nr,d_m,c->x_zmasks);
+                    for(unsigned m=0;m<c->mb;++m) {
+                        const auto off=size_t(m)*n_ff+r0;
+                        c->kernels->act_fused(c->hp->act_kind,c->exp_mid+off,c->up_tmp+off,
+                            c->exp_mid+off,nr,c->kernels->swiglu_limit);
+                    }
+                    return;
+                }
                 for (uint32_t m = 0; m < c->mb; ++m) {
                     const uint32_t t = c->toks[m];
                     c->kernels->fused_gate_up(

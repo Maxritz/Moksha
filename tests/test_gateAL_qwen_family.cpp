@@ -201,13 +201,17 @@ int main(int argc, char** argv) {
         };
         check(zc("qwen3_8_flash") == 1, "AL3 qwen3_8_flash is zero-centered");
         check(zc("qwen3_8")       == 1, "AL3 the qwen3_8 alias is zero-centered too");
-        // AMENDED. This check used to require qwen35 to be NON-zero-centered, on the
-        // reading that the flag was a Qwen3.8-Flash property. The premise was wrong:
-        // qwen35 is the architecture string that every published Qwen3.5 AND
-        // Qwen3.8-27B GGUF declares, and the paper's sentence covers the whole model.
-        // Keeping the old assertion would pin the bug in place. Gate AM7 covers the
-        // reasoning; this stays to pin that the flag is not ambient.
-        check(zc("qwen35")        == 1, "AL3 qwen35 is zero-centered (the string real 3.8 files declare)");
+        // AMENDED. This check used to require qwen35 to be zero-centered, on the
+        // reading of the Qwen3.8-Next paper that the flag covers every norm.
+        // Measured reality: llama.cpp's Qwen3NextModel.convert (which
+        // Qwen3_5TextModel inherits) bakes +1 into every norm weight at
+        // conversion time (conversion/qwen.py: "name.endswith('norm.weight')
+        // ... data_torch = data_torch + 1"), so qwen35 GGUF files carry
+        // ordinary RMSNorm weights (Qwen3.5-9B attn_norm mean 1.033,
+        // Ternary-Bonsai-2-2B mean 1.094, output_norm mean 2.14 / 3.55).
+        // The engine default is therefore OFF; a checkpoint that really
+        // stores residuals can enable it with moksha.zero_centered_rmsnorm=1.
+        check(zc("qwen35")        == 0, "AL3 qwen35 is NOT zero-centered by default (converter already adds +1)");
         check(zc("qwen3")         == 0, "AL3 qwen3 is NOT zero-centered (flag is not ambient)");
         check(zc("qwen2")         == 0, "AL3 qwen2 is NOT zero-centered");
     }

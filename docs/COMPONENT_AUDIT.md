@@ -820,3 +820,93 @@ harnesses already used ceil). Re-validated spirv-val clean (706 words)
 and verify-all PASS (odd case rel 1.81e-06). The A/B verdict (not
 faster, not adopted) stands - this fix only makes the record correct
 for whoever picks the candidate up.
+
+### 14.20 R3 prefill upload integrated + Qwen3.5 correctness fixes (2027-01-01)
+
+Merged the R3 `C:\Users\rr\Desktop\prefillfix` upload into the tree: new
+`src/kv/prefill_rows4.h` (rows4 + packed4 dot), bounded key-tiled
+`grouped` path, `test_prefill_tile`, `test_pf_math`, `pf_fixture`,
+`pf_compare`, `pf_matrix`, `Check-Prefill.ps1`, `Check-Models.ps1`,
+`scripts/replay_prefill.sh`, `CROSS_MODEL.md`, `RESULTS.md`, `PREFILL.md`,
+and the gemv_vnni Q4_K / IQ3_S x4 / PTQ1_0+Q4_0+Q4_0-wide+F16/BF16 kernel
+changes, engine GDN/shared/routed batching and phase-timer isolation.
+
+Integration found and fixed FIVE real bugs (all pre-existing at the previous
+commit except the R3 context):
+
+1. `src/vm/bytecode.cpp` `split_rows()` cleared `hadamard_fwd` on row-range
+   views. qwen35 files with a Hadamard-folded fused `attn_qkv.weight` then
+   fed an UNROTATED input to rotated weights (Gate E test 1 failed). Now
+   inherits the parent metadata.
+2. `src/vm/bytecode.cpp` fused `attn_qkv.weight` on a GDN layer sliced
+   `ssm_in` to only `nq` rows (Q) instead of `base = q+k+v`. The GDN forward
+   reads q at 0, k at g_qdim, v at g_qdim+g_kdim from `ssm_in`, so K/V were
+   stale scratch. Measured: `ssm_in N=2048` -> `N=6144`; ternary Qwen3.5
+   models generated garbage text before, coherent text after.
+3. `src/vm/engine.cpp` batched prefill de-interleaved Qwen3.5's
+   [`q`|gate] Q projection into the single shared `q_buf_` while
+   `attention_decode_batch` reads `pf_q_`; also wrote at raw stride
+   `2*n_heads*kd` instead of compact `n_heads*kd`. Every full-attention
+   layer of every model with `wq_has_interleaved_gate` attended with raw
+   interleaved rows, no q-norm, no RoPE. Fixed in place (compacted into
+   `pf_q_ + b*q_dim`, ascending head/token order). Gate E test 2 caught it.
+4. `src/gguf/arch_registry.cpp`: `zero_centered_rmsnorm` defaulted TRUE for
+   `qwen35`/`qwen35moe`. llama.cpp's Qwen3Next/Qwen3.5 converter already
+   adds +1 to every norm weight at conversion time
+   (`conversion/qwen.py: Qwen3NextModel.modify_tensors`, "data_torch =
+   data_torch + 1"), so GGUF files store ordinary RMSNorm weights (measured:
+   Qwen3.5-9B attn_norm mean 1.033, output_norm 2.14;
+   Ternary-Bonsai-2-2B mean 1.094, 3.55; Ternary-Bonsai-27B 0.97, 1.94).
+   Applying (1+w) again double-shifted the gain. Default now OFF; the
+   per-file override `moksa.zero_centered_rmsnorm=1` remains.
+   Gate AL3 and Gate AM7 updated to pin the measured default.
+5. `src/gguf/arch_registry.cpp`: NextN `n_main_layers` was derived by
+   subtracting `nextn_predict_layers` from `block_count` BEFORE probing
+   `blk.<n_layers>.nextn.eh_proj.weight`. For files that declare
+   `nextn_predict_layers` and store the head one block past block_count,
+   NextN silently disabled itself (`nextn.enabled=0`, Gate E NextN passed
+   only via n-gram drafts). Now probes the tensor first.
+
+Verification (Windows, 5600X, 12T, all switches ON by default):
+
+- `ctest`: 46/46 passed (incl. new `test_prefill_tile`).
+- `moksha-kernel-harness --selfcheck`: ALL PASS; `test_gateA_kernels`: ALL
+  PASS; `test_iq_kernels`: ALL PASS.
+- `test_pf_math`: "FP64 exact: 6 formats x 7 widths, padded stride and mixed
+  zero panels".
+- `pf_compare verify fixture 4 1724`: "IQ3_S FP64 exact verification passed";
+  "All final logits identical to untiled prefill, rows=1724 vocab=320".
+- `test_prefill_tile 12` with rows4 / packed4 / grouped / off: all
+  "PASS bitwise batch vs single row".
+- `pf_matrix` 11 synthetic configs (dense, llama, iq3, ptq, q40, f16, moe,
+  gdn, split, gdnptq, gdnmoe) with all switches on vs off: ALL BIT-IDENTICAL.
+- Real-model SHA-256 generation identity (default ON vs all switches off vs
+  frozen pre-change binary) on s1-mini IQ3_M, Ternary-Bonsai-2-2B PTQ1_0,
+  Llama-3.2-1B Q8_0, MiniCPM5-2B Q4_K_M, Tiny-Moe Q4_K_M: HASH-IDENTICAL
+  for every model.
+
+Measured switch effects (paired, same prompt/seed, hash identical):
+
+- Attention rows4 (1724-token prompt, s1-mini): attn_batch 9984 -> 6056 ms,
+  prefill 16285 -> 11326 ms (105.9 -> 152.2 tok/s; single runs, noisy host).
+- packed4 dot4: +6.7% paired median prefill reduction (5 pairs, s1-mini;
+  attn_batch 6421 -> 5721 ms).
+- IQ3_S x4: +6.5% paired median prefill reduction (8 pairs, s1-mini).
+- WIDE (PTQ1_0): +33.2% paired median prefill reduction (3 pairs,
+  Ternary-Bonsai-2-2B: 57548 -> 39134 ms).
+- GDN batching: +24.5% paired median prefill reduction (3 pairs, Qwen3.5-9B:
+  6402 -> 4803 ms).
+- SHARED+ROUTED batching: +14.6% paired median prefill reduction (3 pairs,
+  Tiny-Moe).
+- Combined default-on vs rows4-only: +11.3% paired median prefill reduction
+  (5 pairs, s1-mini: 11744 -> 10443 ms, attn_batch 6283 -> 5636 ms).
+
+Qwen3.5 correctness: before these fixes Qwen3.5-9B and Ternary-Bonsai-2-2B
+emitted garbage text; after, Qwen3.5-9B greedy output is exactly llama.cpp's
+("The capital of France is Paris. The capital of Germany is Berlin. The
+capital of Italy is Rome. The capital of Spain is Madrid. The capital of
+Portugal is Lisbon. The capital of Greece is Athens. The capital of Turkey
+is Ankara.") and Ternary-Bonsai-2-27B says "The capital of France is Paris."
+Ternary-Bonsai-2-2B is coherent but still diverges from llama.cpp after a
+few tokens (row-0 top1 differs; residual median ~0.9 logits vs ~0.1 for
+9B) - noted as remaining ternary/Hadamard accuracy question.

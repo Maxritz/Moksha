@@ -22,3 +22,13 @@ For Vulkan/RDNA2 (and other backends), also check online/reference implementatio
 - AVX2/NEON fast paths for new IQ types: IQ3_S AVX2 attempt regressed 0.77x and was reverted; needs proper SIMD design.
 - "Fastest possible" target/metric: confirm target model + metric for before/after decode proof (e.g. Tiny-Moe decode tok/s 4T/12T, or Llama-3.2-1B Q8_0 4T).
 
+
+## CPU prefill regression, 2027-01-01
+
+- PF-ROW4 and PF-GROUP. Restored four-row default. Grouped mode uses bounded worker stack scratch. See results/prefill/gates.txt and verify1724.txt.
+- PF-IQ3-X4. Independent FP64 IQ3_S test with 9 widths and random packed indices. See tests/pf_compare.cpp and results/prefill/verify.log.
+- PF-ENGINE-1024. See results/prefill/engine.csv and summary.json. Full engine UNVERIFIED_REFERENCE. Pending real s1-mini paired runs, calibrated ceiling and independent full-model reference before promoting either candidate.
+
+## R3 CPU prefill
+
+PF-CROSS-256 covers eleven synthetic configurations at 30 pairs each. See RESULTS.md and results/cross/bench.csv. PF-MATH-42 covers six projection types and seven widths. PF-LENGTHS covers 33 short and boundary comparisons and five long checks. All matched R2 logits. Keep the new model-dependent paths gated pending production model parity, an independent model reference, calibration and Ryzen measurements. IQ3_S and Q8_0 timings are unresolved. MLA projections, NextN replay, sparse attention and low-occupancy routed experts still require separate measurements.

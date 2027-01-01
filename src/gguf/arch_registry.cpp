@@ -186,22 +186,18 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->gdn_layer_stride   = 4;
         out_hp->gdn_tiled_kv_heads = true;
         out_hp->rope_freq_base     = 1000000.0f;
-        // Zero-centered RMSNorm, same argument as the QWEN3_8_FLASH block above and
-        // the same paper reference (Sec. 2.1.1 says "consistently applied to all other
-        // RMSNorm layers used throughout the model").
-        //
-        // WHY HERE AND NOT ONLY ON qwen3_8_flash: `qwen35` is the architecture string
-        // that every published Qwen3.5 AND Qwen3.8-27B GGUF actually declares -- the
-        // Qwen3.8-27B census reports general.architecture = qwen35, 64 blocks. The
-        // literal string "qwen3_8_flash" is not emitted by any converter. Setting this
-        // flag only on the invented name meant the flag never fired on a real file and
-        // the gates could not notice, because they build their own arch strings.
-        //
-        // `moksha.zero_centered_rmsnorm` overrides either way (0 or 1), so a checkpoint
-        // that disagrees can be run without a rebuild.
-        out_hp->zero_centered_rmsnorm = true;
-        out_hp->zcr_apply_block_norm  = true;
-        out_hp->zcr_apply_qk_norm     = true;
+        // Zero-centered RMSNorm: llama.cpp's Qwen3Next/Qwen3.5 converter already
+        // bakes +1 into every norm weight at conversion time
+        // (conversion/qwen.py: "name.endswith('norm.weight') ...
+        // data_torch = data_torch + 1"), so the GGUF stores ordinary
+        // RMSNorm weights (measured: Qwen3.5-9B attn_norm mean 1.033,
+        // Ternary-Bonsai-2-2B mean 1.094). Applying (1 + w) on top of that
+        // double-shifts the gain and turns generation into garbage.
+        // Default OFF for qwen35; a checkpoint that really stores residuals
+        // can still enable it with moksha.zero_centered_rmsnorm=1.
+        out_hp->zero_centered_rmsnorm = false;
+        out_hp->zcr_apply_block_norm  = false;
+        out_hp->zcr_apply_qk_norm     = false;
     } else if (str_eq(arch, "qwen35moe") || str_eq(arch, "qwen3_5_moe")) {
         out_hp->family             = ArchFamily::QWEN35_MOE;
         out_hp->rope_neox          = true;
@@ -209,10 +205,13 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->gdn_layer_stride   = 4;
         out_hp->gdn_tiled_kv_heads = true;
         out_hp->rope_freq_base     = 1000000.0f;
-        // Same family, same statement, same paper reference as the qwen35 block above.
-        out_hp->zero_centered_rmsnorm = true;
-        out_hp->zcr_apply_block_norm  = true;
-        out_hp->zcr_apply_qk_norm     = true;
+        // Same family, same converter (+1 baked into norm weights at conversion
+        // time: conversion/qwen.py Qwen3NextModel.modify_tensors), so the
+        // GGUF stores ordinary RMSNorm weights. Default OFF; override with
+        // moksha.zero_centered_rmsnorm=1 for a checkpoint that stores residuals.
+        out_hp->zero_centered_rmsnorm = false;
+        out_hp->zcr_apply_block_norm  = false;
+        out_hp->zcr_apply_qk_norm     = false;
     } else if (str_eq(arch, "qwen3next")) {
         out_hp->family           = ArchFamily::QWEN3_NEXT;
         out_hp->rope_neox        = true;
@@ -770,20 +769,36 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     // included the block. It only worked for files that declared N and used N+1.
     // ------------------------------------------------------------------------
     out_hp->n_main_layers = out_hp->n_layers;
-    if (out_hp->nextn_predict_layers > 0 && out_hp->nextn_predict_layers < out_hp->n_layers) {
+    char nextn_name[96];
+    // The NextN/MTP head is stored in TWO different ways:
+    //   inline : block_count = N + 1 and the head is the last declared block
+    //            (blk.N.nextn.*) -- n_main_layers = block_count - nextn_predict_layers
+    //   past   : block_count = N and the head is one past the declared count
+    //            (blk.N.nextn.*) -- n_main_layers = block_count
+    // The tensor presence is the only thing that distinguishes them when the
+    // file also declares nextn_predict_layers: a fixture (and some converters)
+    // declare block_count = N with the head at blk.N. Checking the tensor
+    // first fixes that; the old code subtracted nextn_predict_layers before
+    // probing, which made blk.N unreachable and disabled NextN silently.
+    bool head_past_count = false;
+    {
+        std::snprintf(nextn_name, sizeof(nextn_name), "blk.%u.nextn.eh_proj.weight",
+                      out_hp->n_layers);
+        head_past_count = (gguf.find_tensor(nextn_name) != nullptr);
+    }
+    if (out_hp->nextn_predict_layers > 0 && out_hp->nextn_predict_layers < out_hp->n_layers &&
+        !head_past_count) {
         out_hp->n_main_layers = out_hp->n_layers - out_hp->nextn_predict_layers;
     }
 
-    char nextn_name[96];
-    // Probe both readings: the block just past the declared count (file declares N),
-    // and the last declared block (file declares N + 1).
+    // Probe both readings for files that do not declare the count.
     std::snprintf(nextn_name, sizeof(nextn_name), "blk.%u.nextn.enorm.weight", out_hp->n_main_layers);
     if (gguf.find_tensor(nextn_name) != nullptr && out_hp->nextn_predict_layers == 0) {
         out_hp->nextn_predict_layers = 1;
         out_hp->n_main_layers        = out_hp->n_layers;
     }
     std::snprintf(nextn_name, sizeof(nextn_name), "blk.%u.nextn.eh_proj.weight", out_hp->n_layers);
-    if (gguf.find_tensor(nextn_name) != nullptr && out_hp->nextn_predict_layers == 0) {
+    if (head_past_count && out_hp->nextn_predict_layers == 0) {
         out_hp->nextn_predict_layers = 1;
     }
     out_hp->has_mtp_head = (out_hp->nextn_predict_layers > 0 ||

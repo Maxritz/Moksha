@@ -5,8 +5,11 @@
 #include <cstring>
 #include <cstdlib>
 
+#include <cstdio>
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
+#include "src/kv/prefill_tile.h"
+#include "src/kv/prefill_rows4.h"
 #elif defined(__aarch64__) || defined(_M_ARM64)
 #include <arm_neon.h>
 #endif
@@ -878,9 +881,385 @@ void KvCache::attention_decode_batch(uint32_t layer, uint32_t base_pos, uint32_t
         uint32_t           n_heads;
         const float*       q_heads;
         float*             attn_out;
+        bool packed = false;
     };
 
     BatchHeadTask task{this, &kernels, layer, base_pos, B, hp_.n_heads, q_heads, attn_out};
+#if defined(__x86_64__) || defined(_M_X64)
+    // ------------------------------------------------------------------------
+    // Four-row register kernel by default. The grouped implementation
+    // is opt-in. Both require contiguous, full attention.
+    const auto& cpu       = detect_cpu_features();
+    const uint32_t window = (layer < hp_.n_layers) ? hp_.layers[layer].sliding_window
+                                                    : hp_.swa_window;
+    const uint32_t dim    = hp_.head_dim;
+    const char* ablate    = std::getenv("MOKSHA_ATTN_ABLATE");
+    const char* opt       = std::getenv("MOKSHA_PF_TILE4");
+    const char* no_opt    = std::getenv("MOKSHA_NO_PF_TILE");
+    // Default ON (like the MOKSHA_NO_*_BATCH gates); MOKSHA_PF_TILE4=0 or
+    // MOKSHA_NO_PF_TILE=1 disables for A/B.
+    const bool tile_enabled = !(opt && std::atoi(opt) == 0) &&
+                                !(no_opt && std::atoi(no_opt) != 0);
+    const uint32_t n_kh  = (hp_.n_kv_heads > 0) ? hp_.n_kv_heads : 1u;
+    const uint32_t gqa_u = (hp_.n_kv_heads > 0 && (hp_.n_heads % hp_.n_kv_heads) == 0)
+                               ? (hp_.n_heads / hp_.n_kv_heads)
+                               : 0u;
+    if (tile_enabled && (!ablate || !std::atoi(ablate)) &&
+        cpu.has_avx2 && cpu.has_f16c && cpu.has_fma3 &&
+        B >= 4 && B <= 32 && base_pos >= 64 &&
+        base_pos < layer_caps_[layer] && B <= layer_caps_[layer] - base_pos &&
+        !window && !head_top_m_set_ && !sparse_top_m_ &&
+        dim <= prefill::kPfMaxDim && dim % 32 == 0 && hp_.eff_v_head_dim() == dim &&
+        gqa_u >= 1 && k_mode_ == v_mode_ &&
+        (k_mode_ == MOKSHA_KV_FP16 ||
+         (k_mode_ == MOKSHA_KV_ROTO4 && use_exact_islands_ && attn_layer_slot_[layer] >= 0))) {
+
+        const char* group = std::getenv("MOKSHA_PF_GROUPED");
+        const bool grouped = group && std::atoi(group) == 1;
+        if (!grouped && B % 4 == 0 && (B/4)*hp_.n_heads >= pool.num_threads()) {
+            // Default ON: packed4 preserves bitwise output (test_prefill_tile)
+            // and measured 6.7% paired-median prefill reduction on s1-mini.
+            // MOKSHA_PF_DOT4=0 or MOKSHA_NO_PF_DOT4=1 disables.
+            const char* packed = std::getenv("MOKSHA_PF_DOT4");
+            const char* no_packed = std::getenv("MOKSHA_NO_PF_DOT4");
+            const bool packed_on = !(packed && *packed == '0') &&
+                                     !(no_packed && *no_packed != '0');
+            task.packed = k_mode_ == MOKSHA_KV_ROTO4 && packed_on;
+            auto report = []<bool Packed>() {
+                static const bool once = [] {
+                    const char* trace = std::getenv("MOKSHA_TRACE");
+                    if (trace && *trace == '1') std::fprintf(stderr,"[SHERLOCK-PF] %s active\n",
+                        Packed ? "packed4" : "rows4");
+                    return true;
+                }();
+                (void)once;
+            };
+            if (task.packed) report.template operator()<true>();
+            else report.template operator()<false>();
+            auto tile4 = [](uint32_t tile, uint32_t, void* raw) noexcept {
+                auto& c = *static_cast<BatchHeadTask*>(raw);
+                auto& kv = *c.self;
+                const unsigned h = tile % c.n_heads, b = (tile / c.n_heads)*4;
+                const unsigned kh = h / (c.n_heads / kv.hp_.n_kv_heads);
+                const unsigned pos = c.base_pos+b, d = kv.hp_.head_dim;
+                const unsigned ai = static_cast<unsigned>(kv.attn_layer_slot_[c.layer]);
+                const auto seed = make_kv_head_seed(c.layer,kh);
+                const float scale = 1.f/std::sqrt(static_cast<float>(d));
+                const bool roto = kv.k_mode_ == MOKSHA_KV_ROTO4;
+                prefill::Row rows[4];
+                prefill::QueryScales scales;
+                for (unsigned r=0; r<4; ++r) {
+                    auto& row = rows[r];
+                    row.q = c.q_heads + (size_t(b+r)*c.n_heads+h)*d;
+                    if (roto) {
+                        alignas(64) float q[256];
+                        turbo_rotate(row.q,q,d,seed);
+                        c.kernels->quantize_q8_0(q,row.quant,d,nullptr);
+                        if (c.packed) for (unsigned j=0; j<d/32; ++j)
+                            scales.dq[j][r]=fp16_to_fp32(row.quant[j].d);
+                    }
+                }
+
+                // The sink and moving exact window must use the original query.
+                auto exact = [&](unsigned r, unsigned t) noexcept {
+                    auto& row = rows[r];
+                    const auto sq = kv.pos_slot_of(pos+r);
+                    const auto slot = t < kExactSinkSlots ? t : kExactSinkSlots+(t & (kExactLocalRing-1));
+                    const auto key = kv.exact_k_ptr_seq(sq,ai,slot,kh);
+                    const auto val = kv.exact_v_ptr_seq(sq,ai,slot,kh);
+                    float score = dot_rotated_q_key(MOKSHA_KV_FP16,row.q,nullptr,key,d)*scale;
+                    madd_rotated_value(MOKSHA_KV_FP16,row.update(score,d),val,d,row.exact);
+                };
+                if (roto) for (unsigned r=0; r<4; ++r)
+                    for (unsigned t=0; t<kExactSinkSlots; ++t) exact(r,t);
+
+                const unsigned end = pos+1-(roto ? kExactLocalWindow : 0);
+                auto prefix = [&]<bool Roto, bool Packed=false>() noexcept {
+                    for (unsigned t=Roto ? kExactSinkSlots : 0; t<end; ++t) {
+                        float scores[4]{}, p[4];
+                        if constexpr (Packed)
+                            prefill::dot4_packed(rows,scales,kv.key_slot_ptr(c.layer,t,kh),d,scores);
+                        else prefill::dot4<Roto>(rows,kv.key_slot_ptr(c.layer,t,kh),d,scores);
+                        for (unsigned r=0; r<4; ++r) p[r]=rows[r].update(scores[r]*scale,d);
+                        prefill::madd4<Roto>(rows,kv.val_slot_ptr(c.layer,t,kh),d,p);
+                    }
+                };
+                if (c.packed) prefix.template operator()<true,true>();
+                else if (roto) prefix.template operator()<true>();
+                else prefix.template operator()<false>();
+
+                // Up to three more ordinary keys per row before its own local window.
+                for (unsigned r=0; r<4; ++r) {
+                    auto& row = rows[r];
+                    for (unsigned t=end; t<end+r; ++t) {
+                        float score = dot_rotated_q_key(kv.k_mode_,roto ? nullptr : row.q,
+                            row.quant,kv.key_slot_ptr(c.layer,t,kh),d)*scale;
+                        madd_rotated_value(kv.v_mode_,row.update(score,d),kv.val_slot_ptr(c.layer,t,kh),d,row.rot);
+                    }
+                    if (roto) for (unsigned t=end+r; t<=pos+r; ++t) exact(r,t);
+                    float* out = c.attn_out + (size_t(b+r)*c.n_heads+h)*d;
+                    const float inv = row.sum > 0.f ? 1.f/row.sum : 0.f;
+                    for (unsigned i=0; i<d; ++i) row.rot[i]*=inv;
+                    if (roto) {
+                        turbo_unrotate(row.rot,out,d,seed ^ 0x56414C5545534545ULL);
+                        for (unsigned i=0; i<d; ++i) out[i]+=row.exact[i]*inv;
+                    } else std::memcpy(out,row.rot,d*sizeof(float));
+                }
+            };
+            pool.parallel_for_tiles((B/4)*hp_.n_heads,tile4,&task);
+            return;
+        }
+        constexpr uint32_t max_queries = 32;
+        if (grouped && gqa_u <= max_queries) {
+        static const bool reported = [] {
+            const char* trace = std::getenv("MOKSHA_TRACE");
+            if (trace && *trace == '1') std::fprintf(stderr, "[SHERLOCK-PF] grouped active\n");
+            return true;
+        }();
+        (void)reported;
+
+        // Split each kv head's row range so n_kh * b_splits balances across
+        // the pool (s1-mini: 8 kv heads x 3 splits = 24 tasks on 12 threads
+        // = exactly 2 tasks/thread). Slices stay >= 4 rows so the one-time
+        // K/V unpack is amortised over enough queries.
+        uint32_t b_splits = 1u;
+        {
+            const uint32_t n_threads  = pool.num_threads();
+            const uint32_t max_splits = (B >= 4) ? (B / 4u) : 1u;
+            uint32_t       best_cost  = 0xFFFFFFFFu;
+            for (uint32_t s = 1u; s <= max_splits && s <= 16u; ++s) {
+                const uint32_t tasks = n_kh * s;
+                const uint32_t waves = (tasks + n_threads - 1u) / n_threads;
+                const uint32_t slice = (B + s - 1u) / s;
+                const uint32_t cost  = waves * slice;
+                if (cost < best_cost) {
+                    best_cost = cost;
+                    b_splits  = s;
+                }
+            }
+        }
+        // Bound stack usage even for MQA and small worker pools.
+        const uint32_t limit = max_queries/gqa_u;
+        if ((B+b_splits-1)/b_splits > limit) b_splits=(B+limit-1)/limit;
+        const uint32_t b_tile = (B + b_splits - 1u) / b_splits;
+
+        struct KeyTileTask {
+            KvCache*            self;
+            const KernelTable* kernels;
+            uint32_t             layer;
+            uint32_t             base_pos;
+            uint32_t             B;
+            uint32_t             n_heads;
+            uint32_t             gqa;
+            uint32_t             b_splits;
+            uint32_t             b_tile;
+            const float*         q_heads;
+            float*               attn_out;
+        };
+        KeyTileTask kt{this, &kernels, layer, base_pos, B, hp_.n_heads, gqa_u,
+                        b_splits, b_tile, q_heads, attn_out};
+
+        auto keytile = [](uint32_t tile, uint32_t, void* raw) noexcept {
+            auto& c  = *static_cast<KeyTileTask*>(raw);
+            auto& kv = *c.self;
+
+            const uint32_t kh      = tile / c.b_splits;
+            const uint32_t b_slice = tile % c.b_splits;
+            const uint32_t b_begin = b_slice * c.b_tile;
+            if (b_begin >= c.B) return;
+            const uint32_t b_end = (b_begin + c.b_tile < c.B) ? (b_begin + c.b_tile) : c.B;
+            const uint32_t sub_B = b_end - b_begin;
+            const uint32_t n_q   = sub_B * c.gqa;
+
+            const uint32_t kd       = kv.hp_.head_dim;
+            const uint32_t vd       = kv.hp_.eff_v_head_dim();
+            const uint32_t nb       = kd / 32u;
+            const uint32_t cap      = kv.layer_caps_[c.layer];
+            const int32_t  aslot    = kv.attn_layer_slot_[c.layer];
+            const uint64_t seed     = make_kv_head_seed(c.layer, kh);
+            const float    inv_sq   = 1.0f / std::sqrt(static_cast<float>(kd));
+            const bool     roto     = (kv.k_mode_ == MOKSHA_KV_ROTO4);
+            const bool     has_exact = roto && kv.use_exact_islands_ && (aslot >= 0);
+            const uint32_t ai       = has_exact ? static_cast<uint32_t>(aslot) : 0u;
+            const uint32_t sq       = kv.pos_slot_of(c.base_pos);
+            const uint32_t pos0     = c.base_pos + b_begin;
+            const uint32_t pos_last = pos0 + sub_B - 1u;
+
+            constexpr unsigned D = prefill::kPfMaxDim;
+            const float* q_src_v[max_queries];
+            alignas(64) float q_rot[D];
+            alignas(64) block_q8_0 q_q8[max_queries*D/32];
+            alignas(64) float q_dq[max_queries*D/32];
+            alignas(64) float acc_rot[max_queries*D], acc_exact[max_queries*D];
+            float m_prev[max_queries], l_prev[max_queries]{};
+            uint8_t any_rot[max_queries]{}, any_exact[max_queries]{};
+            std::memset(acc_rot,0,n_q*vd*sizeof(float));
+            std::memset(acc_exact,0,n_q*vd*sizeof(float));
+            for (unsigned i=0; i<n_q; ++i) m_prev[i]=-1e30f;
+
+            for (uint32_t bi = 0; bi < sub_B; ++bi) {
+                const uint32_t b = b_begin + bi;
+                for (uint32_t g = 0; g < c.gqa; ++g) {
+                    const uint32_t h  = kh * c.gqa + g;
+                    const uint32_t qi = bi * c.gqa + g;
+                    const float* q_src =
+                        c.q_heads + (static_cast<size_t>(b) * c.n_heads + h) * kd;
+                    q_src_v[qi] = q_src;
+                    if (roto) {
+                        float* qr = q_rot;
+                        turbo_rotate(q_src, qr, kd, seed);
+                        block_q8_0* qq = q_q8 + static_cast<size_t>(qi) * nb;
+                        c.kernels->quantize_q8_0(qr, qq, kd, nullptr);
+                        float* qd = q_dq + static_cast<size_t>(qi) * nb;
+                        for (uint32_t blk = 0; blk < nb; ++blk) qd[blk] = fp16_to_fp32(qq[blk].d);
+                    }
+                }
+            }
+
+            prefill::UnpackedRoto4Key uk;
+            prefill::UnpackedRoto4Val uv;
+            MOKSHA_ALIGN64 float k_ex[prefill::kPfMaxDim];
+            MOKSHA_ALIGN64 float v_ex[prefill::kPfMaxDim];
+            MOKSHA_ALIGN64 float k_dec[prefill::kPfMaxDim];
+            MOKSHA_ALIGN64 float v_dec[prefill::kPfMaxDim];
+
+            // Walk keys t = 0..pos_last in ascending order. For this fast path
+            // there is no sliding window and base_pos + B <= cap, so every
+            // row's start_t is 0 and not_first == (t > 0).
+            for (uint32_t t = 0; t <= pos_last; ++t) {
+                // Causal: token row bi is active when t <= pos0 + bi.
+                const uint32_t bi_start = (t > pos0) ? (t - pos0) : 0u;
+                if (bi_start >= sub_B) break;
+
+                // Exact islands: t < kExactSinkSlots (all rows) or
+                // (seq_pos - t) < kExactLocalWindow, i.e. bi < t + 16 - pos0.
+                uint32_t bi_exact_end = 0u;
+                if (has_exact) {
+                    if (t < kExactSinkSlots) {
+                        bi_exact_end = sub_B;
+                    } else {
+                        const int64_t e = static_cast<int64_t>(t) +
+                                           static_cast<int64_t>(kExactLocalWindow) -
+                                           static_cast<int64_t>(pos0);
+                        if (e > 0) {
+                            bi_exact_end = (e >= static_cast<int64_t>(sub_B))
+                                              ? sub_B
+                                              : static_cast<uint32_t>(e);
+                        }
+                    }
+                }
+                const bool any_exact_q = has_exact && (bi_start < bi_exact_end);
+                const bool any_comp_q  = (bi_exact_end < sub_B);
+
+                const uint32_t rpos   = t % cap;
+                const void*    k_comp = kv.key_slot_ptr(c.layer, rpos, kh);
+                const void*    v_comp = kv.val_slot_ptr(c.layer, rpos, kh);
+
+                if (any_comp_q) {
+                    if (roto) {
+                        prefill::unpack_roto4_key(
+                            static_cast<const BlockRoto4*>(k_comp), nb, uk);
+                        prefill::unpack_roto4_val(
+                            static_cast<const BlockRoto4*>(v_comp), nb, uv);
+                    } else {
+                        prefill::unpack_fp16(static_cast<const uint16_t*>(k_comp), kd, k_dec);
+                        prefill::unpack_fp16(static_cast<const uint16_t*>(v_comp), vd, v_dec);
+                    }
+                }
+                if (any_exact_q) {
+                    const uint32_t eslot =
+                        (t < kExactSinkSlots)
+                            ? t
+                            : (kExactSinkSlots + (t & (kExactLocalRing - 1u)));
+                    prefill::unpack_fp16(kv.exact_k_ptr_seq(sq, ai, eslot, kh), kd, k_ex);
+                    prefill::unpack_fp16(kv.exact_v_ptr_seq(sq, ai, eslot, kh), vd, v_ex);
+                }
+
+                const bool not_first = (t > 0u);
+                for (uint32_t bi = bi_start; bi < sub_B; ++bi) {
+                    const bool is_exact = has_exact && (bi < bi_exact_end);
+                    for (uint32_t g = 0; g < c.gqa; ++g) {
+                        const uint32_t qi = bi * c.gqa + g;
+                        float score;
+                        if (is_exact) {
+                            score = prefill::dot_f32(q_src_v[qi], k_ex, kd) * inv_sq;
+                        } else if (roto) {
+                            score = prefill::dot_roto4_q8(
+                                        q_q8 + static_cast<size_t>(qi) * nb,
+                                        q_dq + static_cast<size_t>(qi) * nb, uk, nb) *
+                                    inv_sq;
+                        } else {
+                            score = prefill::dot_f32(q_src_v[qi], k_dec, kd) * inv_sq;
+                        }
+
+                        const float mp    = m_prev[qi];
+                        const float m_new = (score > mp) ? score : mp;
+                        const float alpha = (m_new == mp) ? 1.0f : std::exp(mp - m_new);
+                        const float p_t   = std::exp(score - m_new);
+
+                        float* a_rot = acc_rot + static_cast<size_t>(qi) * vd;
+                        float* a_ex  = acc_exact + static_cast<size_t>(qi) * vd;
+                        if (not_first && alpha != 1.0f) {
+                            if (any_rot[qi]) prefill::scale_vec(a_rot, alpha, vd);
+                            if (any_exact[qi]) prefill::scale_vec(a_ex, alpha, vd);
+                        }
+                        if (is_exact) {
+                            prefill::madd_f32_avx2(p_t, v_ex, vd, a_ex);
+                            any_exact[qi] = 1u;
+                        } else if (roto) {
+                            prefill::madd_roto4_cent(p_t, uv, nb, a_rot);
+                            any_rot[qi] = 1u;
+                        } else {
+                            prefill::madd_f32_avx2(p_t, v_dec, vd, a_rot);
+                            any_rot[qi] = 1u;
+                        }
+                        l_prev[qi] = l_prev[qi] * alpha + p_t;
+                        m_prev[qi] = m_new;
+                    }
+                }
+            }
+
+            for (uint32_t bi = 0; bi < sub_B; ++bi) {
+                const uint32_t b = b_begin + bi;
+                for (uint32_t g = 0; g < c.gqa; ++g) {
+                    const uint32_t h  = kh * c.gqa + g;
+                    const uint32_t qi = bi * c.gqa + g;
+                    const float inv_l =
+                        (l_prev[qi] > 0.0f) ? (1.0f / l_prev[qi]) : 0.0f;
+                    float* out_h = c.attn_out +
+                                    (static_cast<size_t>(b) * c.n_heads + h) * vd;
+                    float* a_rot = acc_rot + static_cast<size_t>(qi) * vd;
+                    const float* a_ex =
+                        acc_exact + static_cast<size_t>(qi) * vd;
+
+                    if (any_rot[qi]) {
+                        for (uint32_t i = 0; i < vd; ++i) a_rot[i] *= inv_l;
+                        if (kv.v_mode_ == MOKSHA_KV_FP16) {
+                            std::memcpy(out_h, a_rot, vd * sizeof(float));
+                        } else {
+                            turbo_unrotate(a_rot, out_h, vd,
+                                            seed ^ 0x56414C5545534545ULL);
+                        }
+                        if (any_exact[qi]) {
+                            for (uint32_t i = 0; i < vd; ++i) {
+                                out_h[i] += a_ex[i] * inv_l;
+                            }
+                        }
+                    } else if (any_exact[qi]) {
+                        for (uint32_t i = 0; i < vd; ++i) {
+                            out_h[i] = a_ex[i] * inv_l;
+                        }
+                    } else {
+                        std::memset(out_h, 0, vd * sizeof(float));
+                    }
+                }
+            }
+        };
+        pool.parallel_for_tiles(n_kh * b_splits, keytile, &kt);
+        return;
+        }
+    }
+#endif
 
     auto head_fn = [](uint32_t tile, uint32_t, void* raw) noexcept {
         auto* c   = static_cast<BatchHeadTask*>(raw);

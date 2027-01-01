@@ -87,9 +87,45 @@ ctest --test-dir build-win --output-on-failure -j 4
 | Prefill-heavy | `--threads 6 --no-spec` | More threads help prefill on 5600X. |
 | Measure decode only (steady state) | `--prompt "short" --max-tokens 128 --no-spec` | Longer decode gives stable tok/s. |
 | Long context | `--ctx 32768 --kv turbo4` (or `roto4`) | Use `--plan`/`--suggest-ctx` first. |
-| Debug/trace | env `MOKSHA_TRACE=1` | SHERLOCK per-op breakdown (gated; default off). |
+| Debug/trace | env `MOKSHA_TRACE=1` | SHERLOCK per-op breakdown and which prefill fast paths ran (`rows4 active`, `packed4 active`, `IQ3_S x4 active`, ...). Gated; default off. |
 | Vulkan probe (experimental) | `--vulkan-uma` | Current tree: F32 UMA prefill probe only; quantized Vulkan kernels not yet implemented. |
 | Determinism | `--seed <N> --temp 0` | Greedy/deterministic. |
+
+#### Prefill fast-path switches (CPU, default ON)
+
+Every switch below is bit-identical to its fallback (verified on the FP64 oracle,
+synthetic matrix and real-model SHA-256 output hashes) and is now ON by default.
+Each can be turned off for A/B runs:
+
+| Component | Env switch (default) | Measured effect (Ryzen 5 5600X, 12T) |
+|---|---|---|
+| Attention row tile (4 rows x 1 head, ROTO4/FP16) | `MOKSHA_PF_TILE4=0` or `MOKSHA_NO_PF_TILE=1` disables; default ON | attn_batch 9984 -> 6056 ms, prefill 105.9 -> 152.2 tok/s |
+| ROTO4 packed horizontal reduction (`dot4_packed`) | `MOKSHA_PF_DOT4=0` or `MOKSHA_NO_PF_DOT4=1`; default ON | +6.7% paired prefill (s1-mini) |
+| IQ3_S batch x4 | `MOKSHA_IQ3_X4=0` or `MOKSHA_NO_IQ3_X4=1`; default ON | +6.5% paired prefill (s1-mini) |
+| PTQ1_0 / Q4_0 / F16 / BF16 wide batch | `MOKSHA_PF_WIDE=0` or `MOKSHA_NO_PF_WIDE=1`; default ON | +33% paired prefill (Ternary-Bonsai-2-2B PTQ1_0) |
+| Batched GDN prefill | `MOKSHA_PF_GDN=0` or `MOKSHA_NO_PF_GDN=1`; default ON | +24.5% paired prefill (Qwen3.5-9B) |
+| MoE shared-expert / routed-expert batching | `MOKSHA_PF_SHARED=0`, `MOKSHA_PF_ROUTED=0` (or `MOKSHA_NO_PF_SHARED=1`); default ON | +14.5% paired prefill (Tiny-Moe) |
+
+Example: full default speed on s1-mini (all fast paths on):
+
+```powershell
+.\build-win\bin\moksha.exe --model E:\s1-mini-IQ3_M.gguf --prompt-file prompt.txt --threads 12 --no-spec --max-tokens 64
+```
+
+To reproduce the pre-change baseline (untiled per-token attention + all batch
+candidates off):
+
+```powershell
+$env:MOKSHA_NO_PF_TILE='1'; $env:MOKSHA_NO_PF_WIDE='1'; $env:MOKSHA_NO_PF_GDN='1'
+$env:MOKSHA_NO_PF_SHARED='1'; $env:MOKSHA_NO_PF_ROUTED='1'; $env:MOKSHA_NO_IQ3_X4='1'; $env:MOKSHA_NO_PF_DOT4='1'
+.\build-win\bin\moksha.exe --model E:\s1-mini-IQ3_M.gguf --prompt-file prompt.txt --threads 12 --no-spec
+```
+
+`MOKSHA_TRACE=1` prints the selected implementation,
+e.g. `[SHERLOCK-PF] rows4 active`, `[SHERLOCK-PF] packed4 active`,
+`[SHERLOCK-PF] IQ3_S x4 active`.
+Experimental opt-in: `MOKSHA_PF_GROUPED=1` (shared-KV
+key-tiled attention; bit-identical, measured slower than rows4).
 
 **Measured (5600X, znver3, 4T, no-spec):** Llama-3.2-1B Q8_0 prefill 34.5 / decode 28.3 tok/s; Tiny-Moe Q4_K_M prefill ~528 / decode ~146 tok/s (overhead-dominated); Bonsai-2-2B PTQ1_0 decode 13.0 tok/s; s1-mini IQ3_S decode 13.0 tok/s; Qwen2-1.5B IQ1_M decode 5.5 tok/s.
 

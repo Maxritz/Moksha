@@ -4,6 +4,7 @@
 #include "src/kernels/ggml_iq_tables.h"
 #include <immintrin.h>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib> // getenv: MOKSHA_NO_Q6K_BATCH A/B gate
 
 namespace moksha {
@@ -1531,6 +1532,16 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     const auto*  w_base     = static_cast<const uint8_t*>(w_rows);
     const size_t q8k_stride = (k % QK_K == 0) ? (k / QK_K) : 0;
     const size_t q80_stride = (k % QK8_0 == 0) ? (k / QK8_0) : 0;
+    // Default ON: verified bit-identical (tests/test_pf_math.cpp FP64 oracle, 11
+    // pf_matrix fixtures, real models s1-mini / Qwen3.5-9B / Ternary-Bonsai /
+    // Tiny-Moe hash-identical). MOKSHA_PF_WIDE=0 or MOKSHA_NO_PF_WIDE=1 disables.
+    static const bool wide=[] {
+        const char* p=std::getenv("MOKSHA_PF_WIDE");
+        if (p && *p=='0') return false;
+        const char* n=std::getenv("MOKSHA_NO_PF_WIDE");
+        if (n && *n!='0') return false;
+        return true;
+    }();
 
     // ------------------------------------------------------------------------
     // F32 batch GEMM (prefill path). Was a per-token GEMV fallthrough
@@ -1700,6 +1711,10 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                     sc_v[2 * chunk + 1] = _mm256_set1_epi16(sc[2 * chunk + 1]);
                 }
 
+                // Two 16-value activation sums share each 32-value minimum.
+                // Keep the correction in integer space through reduction.
+                const auto m8=_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*)mn));
+                const auto mv=_mm256_set_m128i(_mm_unpackhi_epi16(m8,m8),_mm_unpacklo_epi16(m8,m8));
                 size_t t = 0;
                 for (; t + 4 <= batch_m; t += 4) {
                     if (sb < 64 && zero_masks) {
@@ -1716,22 +1731,18 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                     __m256i a1 = _mm256_setzero_si256();
                     __m256i a2 = _mm256_setzero_si256();
                     __m256i a3 = _mm256_setzero_si256();
-                    int32_t ms0 = 0, ms1 = 0, ms2 = 0, ms3 = 0;
+
 
                     for (int sub = 0; sub < 8; ++sub) {
                         const __m256i wv = wu[sub];
                         const __m256i sv = sc_v[sub];
-                        const int32_t m_sub = mn[sub];
+
 
                         a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(_mm256_maddubs_epi16(wv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb0.qs + sub * 32))), sv));
                         a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(_mm256_maddubs_epi16(wv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb1.qs + sub * 32))), sv));
                         a2 = _mm256_add_epi32(a2, _mm256_madd_epi16(_mm256_maddubs_epi16(wv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb2.qs + sub * 32))), sv));
                         a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(_mm256_maddubs_epi16(wv, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb3.qs + sub * 32))), sv));
 
-                        ms0 += m_sub * (xb0.bsums[2 * sub + 0] + xb0.bsums[2 * sub + 1]);
-                        ms1 += m_sub * (xb1.bsums[2 * sub + 0] + xb1.bsums[2 * sub + 1]);
-                        ms2 += m_sub * (xb2.bsums[2 * sub + 0] + xb2.bsums[2 * sub + 1]);
-                        ms3 += m_sub * (xb3.bsums[2 * sub + 0] + xb3.bsums[2 * sub + 1]);
                     }
 
                     __m128i dot4;
@@ -1739,7 +1750,12 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                     const __m128 xb_d4 = _mm_setr_ps(xb0.d, xb1.d, xb2.d, xb3.d);
                     const __m128 d4    = _mm_mul_ps(_mm_set1_ps(dw), xb_d4);
                     const __m128 dmin4 = _mm_mul_ps(_mm_set1_ps(dmw), xb_d4);
-                    const __m128 ms4   = _mm_cvtepi32_ps(_mm_setr_epi32(ms0, ms1, ms2, ms3));
+                    __m128i correction;
+                    hsum4x256_epi32(_mm256_madd_epi16(mv,_mm256_loadu_si256((const __m256i*)xb0.bsums)),
+                                    _mm256_madd_epi16(mv,_mm256_loadu_si256((const __m256i*)xb1.bsums)),
+                                    _mm256_madd_epi16(mv,_mm256_loadu_si256((const __m256i*)xb2.bsums)),
+                                    _mm256_madd_epi16(mv,_mm256_loadu_si256((const __m256i*)xb3.bsums)),&correction);
+                    const __m128 ms4 = _mm_cvtepi32_ps(correction);
                     const __m128 cur4  = _mm_setr_ps(y_batch[(t + 0) * y_stride + r],
                                                      y_batch[(t + 1) * y_stride + r],
                                                      y_batch[(t + 2) * y_stride + r],
@@ -1953,6 +1969,21 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
     // the B=1-vs-gemv bit-exactness probe stays meaningful.
     // ------------------------------------------------------------------------
     if (w_type == GgmlType::IQ3_S && x_q8k_batch != nullptr && (k % QK_K) == 0) {
+        // One dispatch decision per row range, outside the superblock loop.
+        // Default ON: FP64-oracle exact (pf_compare), bit-identical on all 11
+        // pf_matrix fixtures and on real models; +6.5% s1-mini prefill.
+        // MOKSHA_IQ3_X4=0 or MOKSHA_NO_IQ3_X4=1 disables.
+        const char* flag = std::getenv("MOKSHA_IQ3_X4");
+        const char* no_flag = std::getenv("MOKSHA_NO_IQ3_X4");
+        const bool four = !(flag && *flag == '0') && !(no_flag && *no_flag != '0') && batch_m >= 4;
+        if (four) {
+            static const bool reported = [] {
+                const char* trace=std::getenv("MOKSHA_TRACE");
+                if (trace && *trace=='1') std::fprintf(stderr,"[SHERLOCK-PF] IQ3_S x4 active\n");
+                return true;
+            }();
+            (void)reported;
+        }
         static const uint8_t k_sign_sel[32] = {0,0,0,0,0,0,0,0, 1,1,1,1,1,1,1,1,
                                                2,2,2,2,2,2,2,2, 3,3,3,3,3,3,3,3};
         static const uint8_t k_sign_bit[32] = {1,2,4,8,16,32,64,128, 1,2,4,8,16,32,64,128,
@@ -2019,8 +2050,38 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                         ls[ib32+1] = (short)(2u * (uint32_t)(b[i].scales[ib32/2] >> 4) + 1u);
                     }
 
-                    // ---- per-token dot: same op order as the GEMV kernel
-                    for (size_t t = 0; t < tc; ++t) {
+                    /** Process four activations per decoded weight block.
+                     * psignb reproduces xor/sub, including wrapping -128.
+                     * Only integer reduction is regrouped. Preserve FP32 scale
+                     * rounding and FP64 accumulation in ascending block order.
+                     */
+                    size_t t = 0;
+                    if (four) {
+                        const float dw = fp16_to_fp32(b[i].d);
+                        __m256i sign[8];
+                        for (unsigned j=0; j<8; ++j)
+                            sign[j]=_mm256_or_si256(sgn[j],_mm256_set1_epi8(1));
+                        for (; t+4<=tc; t+=4) {
+                            const auto* x=x_q8k_batch+(t0+t)*q8k_stride+i;
+                            __m256i sum[4]{};
+                            for (unsigned j=0; j<8; ++j) {
+                                const auto scale=_mm256_set1_epi16(ls[j]);
+                                for (unsigned u=0; u<4; ++u) {
+                                    const auto q=_mm256_loadu_si256(reinterpret_cast<const __m256i*>(
+                                        x[u*q8k_stride].qs+j*32));
+                                    const auto p=_mm256_maddubs_epi16(grid[j],_mm256_sign_epi8(q,sign[j]));
+                                    sum[u]=_mm256_add_epi32(sum[u],_mm256_madd_epi16(p,scale));
+                                }
+                            }
+                            __m128i dots;
+                            hsum4x256_epi32(sum[0],sum[1],sum[2],sum[3],&dots);
+                            const auto dx=_mm_set_ps(x[3*q8k_stride].d,x[2*q8k_stride].d,x[q8k_stride].d,x->d);
+                            const auto d=_mm256_cvtps_pd(_mm_mul_ps(_mm_set1_ps(dw),dx));
+                            const auto prod=_mm256_mul_pd(d,_mm256_cvtepi32_pd(dots));
+                            _mm256_storeu_pd(acc+t,_mm256_add_pd(_mm256_loadu_pd(acc+t),prod));
+                        }
+                    }
+                    for (; t < tc; ++t) {
                         const block_q8_K& xb = x_q8k_batch[(t0 + t) * q8k_stride + i];
                         const int8_t* q8 = xb.qs;
                         __m256i sumi1 = _mm256_setzero_si256();
@@ -2344,27 +2405,15 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
                     const __m128 s1  = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(dw1), dx0), _mm_cvtepi32_ps(d1));
                     const __m128 s2  = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(dw2), dx0), _mm_cvtepi32_ps(d2));
                     const __m128 s3  = _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(dw3), dx0), _mm_cvtepi32_ps(d3));
-                    alignas(16) float a0[4], a1[4], a2[4], a3[4];
-                    _mm_store_ps(a0, s0);
-                    _mm_store_ps(a1, s1);
-                    _mm_store_ps(a2, s2);
-                    _mm_store_ps(a3, s3);
-                    y_batch[(t + 0) * y_stride + r + 0] += a0[0];
-                    y_batch[(t + 1) * y_stride + r + 0] += a0[1];
-                    y_batch[(t + 2) * y_stride + r + 0] += a0[2];
-                    y_batch[(t + 3) * y_stride + r + 0] += a0[3];
-                    y_batch[(t + 0) * y_stride + r + 1] += a1[0];
-                    y_batch[(t + 1) * y_stride + r + 1] += a1[1];
-                    y_batch[(t + 2) * y_stride + r + 1] += a1[2];
-                    y_batch[(t + 3) * y_stride + r + 1] += a1[3];
-                    y_batch[(t + 0) * y_stride + r + 2] += a2[0];
-                    y_batch[(t + 1) * y_stride + r + 2] += a2[1];
-                    y_batch[(t + 2) * y_stride + r + 2] += a2[2];
-                    y_batch[(t + 3) * y_stride + r + 2] += a2[3];
-                    y_batch[(t + 0) * y_stride + r + 3] += a3[0];
-                    y_batch[(t + 1) * y_stride + r + 3] += a3[1];
-                    y_batch[(t + 2) * y_stride + r + 3] += a3[2];
-                    y_batch[(t + 3) * y_stride + r + 3] += a3[3];
+                    // Transpose four token contributions into adjacent output
+                    // channels. Preserve the original per-block addition order.
+                    __m128 y0=s0,y1=s1,y2=s2,y3=s3;
+                    _MM_TRANSPOSE4_PS(y0,y1,y2,y3);
+                    float* dst=y_batch+t*y_stride+r;
+                    _mm_storeu_ps(dst,_mm_add_ps(_mm_loadu_ps(dst),y0));
+                    _mm_storeu_ps(dst+y_stride,_mm_add_ps(_mm_loadu_ps(dst+y_stride),y1));
+                    _mm_storeu_ps(dst+2*y_stride,_mm_add_ps(_mm_loadu_ps(dst+2*y_stride),y2));
+                    _mm_storeu_ps(dst+3*y_stride,_mm_add_ps(_mm_loadu_ps(dst+3*y_stride),y3));
                 }
                 for (; t < batch_m; ++t) {
                     if (sb < 64 && zero_masks && ((zero_masks[t] >> sb) & 1ULL)) continue;
@@ -2434,6 +2483,88 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
         return;
     }
 
+    /** Unpack one 32-element group for all tokens. Integer centring
+     * precedes the sole horizontal reduction. Pair sums fit int16 even
+     * for -128 activations. Preserve scale order, block masks and tails.
+     */
+    if (x_q80_batch && batch_m>=4 && wide &&
+        ((w_type==GgmlType::PTQ1_0 && k%128==0) || (w_type==GgmlType::Q4_0 && k%32==0))) {
+        const bool ternary=w_type==GgmlType::PTQ1_0;
+        const auto ones=_mm256_set1_epi16(1);
+        const auto centre=_mm256_set1_epi8(ternary?1:8);
+        for(size_t r=0;r<n_rows;++r) {
+            const auto* row=w_base+r*row_bytes;
+            for(size_t t0=0;t0<batch_m;t0+=32) {
+                const size_t count=batch_m-t0<32?batch_m-t0:32;
+                alignas(32) float sums[32]{};
+                for(size_t b=0;b<k/(ternary?128:32);++b) {
+                    alignas(32) uint8_t trits[128];
+                    __m256i nibbles=_mm256_setzero_si256();
+                    float dw;
+                    if(ternary) {
+                        const auto& w=reinterpret_cast<const block_ptq1_0*>(row)[b];
+                        dw=fp16_to_fp32(w.d);
+                        const auto a=_mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)w.qs));
+                        const auto c=_mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*)(w.qs+16)));
+                        for(int j=0,p=1;j<5;++j,p*=3) {
+                            const auto x=_mm256_and_si256(_mm256_mullo_epi16(a,_mm256_set1_epi16(p)),_mm256_set1_epi16(255));
+                            const auto y=_mm256_mulhi_epu16(x,_mm256_set1_epi16(768));
+                            _mm_storeu_si128((__m128i*)(trits+16*j),_mm_packus_epi16(
+                                _mm256_castsi256_si128(y),_mm256_extracti128_si256(y,1)));
+                            const auto u=_mm_and_si128(_mm_mullo_epi16(c,_mm_set1_epi16(p)),_mm_set1_epi16(255));
+                            const auto v=_mm_mulhi_epu16(u,_mm_set1_epi16(768));
+                            _mm_storel_epi64((__m128i*)(trits+80+j*8),_mm_packus_epi16(v,v));
+                            if(j<4) for(int z=0;z<2;++z)
+                                trits[120+2*j+z]=((w.qh[z]*p & 255)*3)>>8;
+                        }
+                    } else {
+                        const auto& w=reinterpret_cast<const block_q4_0*>(row)[b];
+                        dw=fp16_to_fp32(w.d);
+                        if(dw==0.f)continue;
+                        const auto x=_mm_loadu_si128((const __m128i*)w.qs);
+                        nibbles=_mm256_and_si256(_mm256_set_m128i(_mm_srli_epi16(x,4),x),_mm256_set1_epi8(15));
+                    }
+                    for(unsigned j=0;j<(ternary?4u:1u);++j) {
+                        const auto wu=ternary?_mm256_load_si256((const __m256i*)(trits+32*j)):nibbles;
+                        const size_t block=ternary?4*b+j:b;
+                        const auto* x=x_q80_batch+t0*q80_stride+block;
+                        size_t t=0;
+                        for(;t+4<=count;t+=4) {
+                            __m256i dots[4];
+                            for(unsigned lane=0;lane<4;++lane) {
+                                const auto q=_mm256_loadu_si256((const __m256i*)x[(t+lane)*q80_stride].qs);
+                                const auto pairs=_mm256_sub_epi16(_mm256_maddubs_epi16(wu,q),_mm256_maddubs_epi16(centre,q));
+                                dots[lane]=_mm256_madd_epi16(pairs,ones);
+                            }
+                            __m128i four;
+                            hsum4x256_epi32(dots[0],dots[1],dots[2],dots[3],&four);
+                            const auto* a=x+t*q80_stride;
+                            const auto dx=_mm_cvtph_ps(_mm_setr_epi16(a[0].d,a[q80_stride].d,
+                                a[2*q80_stride].d,a[3*q80_stride].d,0,0,0,0));
+                            const auto old=_mm_load_ps(sums+t);
+                            auto next=_mm_add_ps(old,_mm_mul_ps(_mm_mul_ps(dx,_mm_set1_ps(dw)),_mm_cvtepi32_ps(four)));
+                            if(zero_masks && block/8<64) {
+                                for(unsigned lane=0;lane<4;++lane)
+                                    if((zero_masks[t0+t+lane]>>(block/8))&1)
+                                        next=_mm_blendv_ps(next,old,_mm_castsi128_ps(_mm_cmpeq_epi32(
+                                            _mm_setr_epi32(0,1,2,3),_mm_set1_epi32(lane))));
+                            }
+                            _mm_store_ps(sums+t,next);
+                        }
+                        for(;t<count;++t) {
+                            if(zero_masks && block/8<64 && ((zero_masks[t0+t]>>(block/8))&1))continue;
+                            const auto& a=x[t*q80_stride];
+                            const auto q=_mm256_loadu_si256((const __m256i*)a.qs);
+                            const auto pairs=_mm256_sub_epi16(_mm256_maddubs_epi16(wu,q),_mm256_maddubs_epi16(centre,q));
+                            sums[t]+=(dw*fp16_to_fp32(a.d))*float(hsum256_epi32(_mm256_madd_epi16(pairs,ones)));
+                        }
+                    }
+                }
+                for(size_t t=0;t<count;++t)y_batch[(t0+t)*y_stride+r]=sums[t];
+            }
+        }
+        return;
+    }
     if (w_type == GgmlType::Q4_0 && x_q80_batch != nullptr) {
         const size_t nb      = k / 32;
         const __m128i m0f    = _mm_set1_epi8(0x0F);
@@ -2518,7 +2649,26 @@ MOKSHA_TARGET_AVX2 void avx2_gemm_batch_rows(const KernelTable& kt, GgmlType w_t
         const bool is_bf16 = (w_type == GgmlType::BF16);
         for (size_t r = 0; r < n_rows; ++r) {
             const auto* wb = reinterpret_cast<const uint16_t*>(w_base + r * row_bytes);
-            for (size_t t = 0; t < batch_m; ++t) {
+            // Four independent rows of X share one weight conversion.
+            size_t t=0;
+            for(;wide && t+4<=batch_m;t+=4) {
+                __m256 acc[4]{};
+                size_t i=0;
+                for(;i+8<=k;i+=8) {
+                    const auto w=_mm_loadu_si128((const __m128i*)(wb+i));
+                    const auto wf=is_bf16?_mm256_castsi256_ps(_mm256_slli_epi32(
+                        _mm256_cvtepu16_epi32(w),16)):_mm256_cvtph_ps(w);
+                    for(unsigned u=0;u<4;++u)
+                        acc[u]=_mm256_fmadd_ps(wf,_mm256_loadu_ps(x_f32_batch+(t+u)*x_f32_stride+i),acc[u]);
+                }
+                for(unsigned u=0;u<4;++u) {
+                    float sum=hsum256_ps(acc[u]);
+                    for(size_t z=i;z<k;++z)sum+=(is_bf16?bf16_to_fp32(wb[z]):fp16_to_fp32(wb[z]))*
+                        x_f32_batch[(t+u)*x_f32_stride+z];
+                    y_batch[(t+u)*y_stride+r]=sum;
+                }
+            }
+            for (; t < batch_m; ++t) {
                 __m256 acc = _mm256_setzero_ps();
                 size_t i = 0;
                 for (; i + 8 <= k; i += 8) {

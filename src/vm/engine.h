@@ -248,7 +248,8 @@ private:
     // Shared body of the attention layer, parameterised by how far it runs. `read_out ==
     // false` stops after the KV store (see execute_layer_qkv_only).
     bool execute_layer_attention_impl(const LayerBindings& lb, uint32_t seq_pos,
-                                      const float* h_in, float* proj_out, bool read_out) noexcept;
+                                      const float* h_in, float* proj_out, bool read_out, int gdn_row=-1) noexcept;
+    bool prefill_gdn(const LayerBindings&, uint32_t B, uint32_t pos) noexcept;
     // Projection half only: computes Q/K/V and, for an attention layer, writes this token's
     // KV row -- but performs no attention read-out and no output projection. Used by the
     // dynamic-depth gate to keep the KV of skipped layers complete. Returns false for a GDN

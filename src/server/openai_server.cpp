@@ -3,7 +3,7 @@
 #if defined(_WIN32)
 #define CLOSESOCK(fd) do { ::shutdown((SOCKET)(fd), SD_BOTH); ::closesocket((SOCKET)(fd)); } while(0)
 #else
-#define CLOSESOCK(fd) do { CLOSESOCK(fd); } while(0)
+#define CLOSESOCK(fd) do { ::shutdown((fd), SHUT_RDWR); ::close(fd); } while(0)
 #endif
 
 #include "include/moksha.h"

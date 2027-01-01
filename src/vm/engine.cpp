@@ -31,9 +31,9 @@ struct EnginePhaseTimer {
     uint32_t ffn_gemv_calls  = 0;
     uint64_t sample_ns    = 0;
     uint32_t count        = 0;
-    // Prefill phase timers (run_prefill_chunk_batched). Prefill attention is
-    // per-token (kv_.attention_decode in the b-loop) while the GEMMs are
-    // batched -- these counters are how that claim is measured, not assumed.
+    // Prefill phases are scoped to one request. Subtimers overlap their parent.
+    uint64_t pf_recurrent_ns=0, pf_routes_ns=0, pf_shared_ns=0;
+    uint32_t pf_gdn_batches=0, pf_serial_rows=0, pf_shared_batches=0;
     uint64_t pf_qkv_ns   = 0;   // batched QKV GEMM
     uint64_t pf_attn_ns  = 0;   // per-token rope+KV store+attention_decode loop
     uint64_t pf_attn_kv_ns = 0; //   sub: store_kv loop over the chunk
@@ -49,7 +49,7 @@ struct EnginePhaseTimer {
     uint32_t pf_chunks   = 0;
     uint32_t pf_rows     = 0;
 };
-static EnginePhaseTimer g_ephase = {};
+static thread_local EnginePhaseTimer g_ephase = {};
 #define PHASE_BEGIN(field) \
     uint64_t _t0_##field = pal::monotonic_ns();
 #define PHASE_END(field) \
@@ -1238,6 +1238,8 @@ moksha_status_t MokshaEngine::open(const char* gguf_path, const moksha_config_t*
     pf_ffn_up_    = arena_.alloc_array<float>(static_cast<size_t>(kPrefillChunk) * eff_ff, 256);
     pf_q8k_       = arena_.alloc_array<block_q8_K>(static_cast<size_t>(kPrefillChunk) * ((max_act + QK_K - 1) / QK_K + 2));
     pf_q80_       = arena_.alloc_array<block_q8_0>(static_cast<size_t>(kPrefillChunk) * ((max_act + QK8_0 - 1) / QK8_0 + 2));
+    moe_ws_.gather_k=pf_q8k_;
+    moe_ws_.gather_0=pf_q80_;
     spec_h_norm_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.d_model, 256);
     spec_logits_  = arena_.alloc_array<float>(static_cast<size_t>(kMaxSpecBatch) * hp_.n_vocab, 256);
     pf_routes_    = arena_.alloc_array<SelectedExpert>(static_cast<size_t>(kPrefillChunk) *
@@ -1838,7 +1840,7 @@ void MokshaEngine::parallel_gemm_gate_up(const TensorBinding& w_gate, const Tens
 // optional K/V biases) cannot drift between them.
 bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_t seq_pos,
                                                 const float* h_in, float* out_proj,
-                                                bool read_out) noexcept {
+                                                bool read_out, int gdn_row) noexcept {
     const uint32_t kd     = hp_.head_dim;
     const uint32_t vd     = hp_.eff_v_head_dim();
     const uint32_t q_dim  = hp_.n_heads * kd;
@@ -1847,7 +1849,8 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
     const uint32_t ao_dim = hp_.n_heads * vd;
     uint32_t       wo_in  = ao_dim;
 
-    { uint64_t _tn = pal::monotonic_ns(); block_norm_fn()(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps); g_ephase.norm_ns += pal::monotonic_ns() - _tn; g_ephase.norm_calls++; }
+    if(gdn_row>=0) std::memcpy(h_norm_,pf_ffn_in_+size_t(gdn_row)*hp_.d_model,hp_.d_model*sizeof(float));
+    else { uint64_t _tn = pal::monotonic_ns(); block_norm_fn()(h_norm_, h_in, lb.attn_norm_f32, hp_.d_model, hp_.rms_eps); g_ephase.norm_ns += pal::monotonic_ns() - _tn; g_ephase.norm_calls++; }
     if (trace::enabled()) {
         trace::tensor_here("h_in_residual", lb.layer_idx, h_in, hp_.d_model);
         trace::tensor_here("attn_norm_out", lb.layer_idx, h_norm_, hp_.d_model);
@@ -1946,7 +1949,14 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
         const float* x_gdn = prepare_act_for_weights(h_norm_, hp_.d_model, any_had, false, need_q8k, need_q80);
 
         const float* z_ptr = nullptr;
-        if (lb.ssm_in.ptr) {
+        if (gdn_row>=0) {
+            std::memcpy(q_buf_,pf_q_+size_t(gdn_row)*g_qdim,g_qdim*sizeof(float));
+            std::memcpy(k_buf_,pf_k_+size_t(gdn_row)*g_kdim,g_kdim*sizeof(float));
+            std::memcpy(v_buf_,pf_v_+size_t(gdn_row)*g_vdim,g_vdim*sizeof(float));
+            if(lb.attn_gate.ptr || (lb.ssm_in.ptr && !lb.ssm_in_is_qkv_only &&
+                lb.ssm_in.rows>=g_qdim+g_kdim+g_vdim+g_zdim))
+                z_ptr=pf_z_gate_+size_t(gdn_row)*g_zdim;
+        } else if (lb.ssm_in.ptr) {
             parallel_gemv(lb.ssm_in, x_gdn, act_q8k_, act_q80_, gdn_conv_buf_);
             std::memcpy(q_buf_, gdn_conv_buf_, g_qdim * sizeof(float));
             std::memcpy(k_buf_, gdn_conv_buf_ + g_qdim, g_kdim * sizeof(float));
@@ -2032,6 +2042,10 @@ bool MokshaEngine::execute_layer_attention_impl(const LayerBindings& lb, uint32_
         kv_.gdn_step_and_query(lb.layer_idx, q_buf_, k_buf_, v_buf_,
                                alpha_ptr, beta_ptr, 0.92f, z_ptr, lb.ssm_norm_f32,
                                use_q_l2, attn_out_, &pool_);
+        if(gdn_row>=0) {
+            std::memcpy(out_proj,attn_out_,g_zdim*sizeof(float));
+            return true;
+        }
     } else {
         // ====================================================================
         // Full / SWA / iRoPE / Partial-RoPE / QK-Norm / Qwen3.5 Gated Attention
@@ -3079,6 +3093,66 @@ void MokshaEngine::forward_verify_batch_internal(const int32_t* tokens, uint32_t
                   pf_q8k_, pf_q80_, spec_logits_, hp_.n_vocab, B);
 }
 
+/** Run the independent GDN projections across the chunk. The depthwise
+ * convolution, alpha/beta gates and delta update remain in token order.
+ * Return false only BEFORE any state mutation. Reuse the existing Q/K/V/Z
+ * planes, including for a fused weight view, with no new arena storage.
+ */
+bool MokshaEngine::prefill_gdn(const LayerBindings& lb, uint32_t B, uint32_t pos) noexcept {
+    if (!lb.is_gdn || lb.is_mla || lb.has_mamba2 || !hp_.ssm_dt_rank ||
+        hp_.hadamard.enabled || trace::enabled() || trace_on_ || B<4) return false;
+    const uint32_t dm=hp_.d_model;
+    const uint32_t q=hp_.gdn_n_k_heads()*hp_.gdn_k_head_dim();
+    const uint32_t v=hp_.gdn_n_v_heads()*hp_.gdn_v_head_dim();
+    if (!q || !v || !lb.wo.ptr || lb.wo.cols!=v || lb.wo.rows!=dm) return false;
+    TensorBinding wq=lb.wq, wk=lb.wk, wv=lb.wv, wz=lb.attn_gate;
+    if (lb.ssm_in.ptr) {
+        const auto& w=lb.ssm_in;
+        if (w.cols!=dm || w.rows<2*q+v) return false;
+        auto band=[&](unsigned offset,unsigned rows) {
+            TensorBinding a=w;
+            a.ptr=static_cast<const uint8_t*>(w.ptr)+size_t(offset)*ggml_row_bytes(w.type,dm);
+            a.rows=rows;
+            return a;
+        };
+        wq=band(0,q); wk=band(q,q); wv=band(2*q,v);
+        if (!lb.ssm_in_is_qkv_only && w.rows>=2*q+2*v) wz=band(2*q+v,v);
+    }
+    if (!wq.ptr || !wk.ptr || !wv.ptr || wq.rows!=q || wk.rows!=q || wv.rows!=v ||
+        wq.cols!=dm || wk.cols!=dm || wv.cols!=dm || (wz.ptr && (wz.rows!=v || wz.cols!=dm))) return false;
+    bool needk=false,need0=false;
+    for (const auto* w:{&wq,&wk,&wv,&wz}) if(w->ptr) {
+        needk|=ggml_uses_q8_K(w->type);
+        need0|=ggml_uses_q8_0(w->type);
+    }
+    if ((needk && dm%256) || (need0 && dm%32) ||
+        (ggml_uses_q8_K(lb.wo.type) && v%256) || (ggml_uses_q8_0(lb.wo.type) && v%32)) return false;
+    for(unsigned b=0;b<B;++b) {
+        auto* x=pf_ffn_in_+size_t(b)*dm;
+        block_norm_fn()(x,pf_h_+size_t(b)*dm,lb.attn_norm_f32,dm,hp_.rms_eps);
+        if(needk) kernels_.quantize_q8_K(x,pf_q8k_+size_t(b)*(dm/256),dm,nullptr,nullptr);
+        if(need0) kernels_.quantize_q8_0(x,pf_q80_+size_t(b)*(dm/32),dm,nullptr);
+    }
+    parallel_gemm_qkv(wq,pf_q_,q,wk,pf_k_,q,wv,pf_v_,v,pf_ffn_in_,dm,pf_q8k_,pf_q80_,B);
+    if(wz.ptr) parallel_gemm(wz,pf_ffn_in_,dm,pf_q8k_,pf_q80_,pf_z_gate_,v,B);
+    for(unsigned b=0;b<B;++b) {
+        auto* out=pf_attn_out_+size_t(b)*v;
+        execute_layer_attention_impl(lb,pos+b,pf_h_+size_t(b)*dm,out,true,int(b));
+        if(ggml_uses_q8_K(lb.wo.type))
+            kernels_.quantize_q8_K(out,pf_q8k_+size_t(b)*(v/256),v,nullptr,nullptr);
+        if(ggml_uses_q8_0(lb.wo.type))
+            kernels_.quantize_q8_0(out,pf_q80_+size_t(b)*(v/32),v,nullptr);
+    }
+    parallel_gemm(lb.wo,pf_attn_out_,v,pf_q8k_,pf_q80_,pf_ffn_out_,dm,B);
+    for(unsigned b=0;b<B;++b) for(unsigned i=0;i<dm;++i) {
+        size_t ix=size_t(b)*dm+i;
+        float y=pf_ffn_out_[ix];
+        if(lb.o_bias_f32)y+=lb.o_bias_f32[i];
+        pf_h_[ix]+=y;
+    }
+    return true;
+}
+
 void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32_t B,
                                              uint32_t base_pos) noexcept {
     const uint32_t d_m      = hp_.d_model;
@@ -3115,32 +3189,45 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             dense_store_.on_enter_layer_attn(l);
         }
 
+        // Diagnostic only. A model's filename is not a reliable indication of
+        // the per-projection weight type. Dump first-chunk shapes outside
+        // throughput runs, without interpreting nominal bytes as DRAM reads.
+        if(base_pos==0 && pass==0) {
+            static const bool shapes=[]{
+                const char* p=std::getenv("MOKSHA_PF_SHAPES");
+                return p && *p=='1';
+            }();
+            if(shapes) {
+                auto describe=[&](const char* name,const TensorBinding& w) {
+                    if(!w.rows || !w.cols) return;
+                    const char* fmt="other";
+                    switch(w.type) {
+#define PF_FMT(t) case GgmlType::t: fmt=#t; break
+                        PF_FMT(Q2_K); PF_FMT(Q3_K); PF_FMT(Q4_K); PF_FMT(Q5_K); PF_FMT(Q6_K);
+                        PF_FMT(Q4_0); PF_FMT(Q8_0); PF_FMT(PTQ1_0); PF_FMT(IQ3_S);
+                        PF_FMT(IQ3_XXS); PF_FMT(IQ2_XXS); PF_FMT(F32); PF_FMT(F16); PF_FMT(BF16);
+#undef PF_FMT
+                        default: break;
+                    }
+                    std::fprintf(stderr,"[PF-SHAPE] layer=%u op=%s type=%s(%u) chunk=%u N=%u K=%u bytes=%llu\n",
+                        l,name,fmt,unsigned(w.type),B,w.rows,w.cols,
+                        (unsigned long long)(size_t(w.rows)*ggml_row_bytes(w.type,w.cols)));
+                };
+                describe("q",lb.wq); describe("k",lb.wk); describe("v",lb.wv);
+                describe("ssm_in",lb.ssm_in); describe("attn_gate",lb.attn_gate);
+                describe("o",lb.wo); describe("gate",lb.w_gate); describe("up",lb.w_up);
+                describe("down",lb.w_down); describe("router",lb.w_router);
+            }
+        }
+
         // --------------------------------------------------------------------
         // 1. Batched Attention Block across all B tokens
         // --------------------------------------------------------------------
-        if (!lb.is_mla && !lb.is_gdn) {
+        if (!lb.is_mla && !lb.is_gdn && !lb.has_mamba2) {
             const bool need_qkv_q8k = ggml_uses_q8_K(lb.wq.type) || ggml_uses_q8_K(lb.wk.type) || ggml_uses_q8_K(lb.wv.type);
             const bool need_qkv_q80 = ggml_uses_q8_0(lb.wq.type) || ggml_uses_q8_0(lb.wk.type) || ggml_uses_q8_0(lb.wv.type);
             const uint32_t q8k_s    = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;
             const uint32_t q80_s    = (d_m % QK8_0 == 0) ? (d_m / QK8_0) : 0u;
-
-            for (uint32_t b = 0; b < B; ++b) {
-                float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
-                block_norm_fn()(xn, pf_h_ + static_cast<size_t>(b) * d_m, lb.attn_norm_f32, d_m, hp_.rms_eps);
-                if (trace::wants(base_pos + b)) {
-                    trace::tensor("attn_norm_out", l, xn, d_m, base_pos + b);
-                }
-                if (lb.wq.hadamard_fwd && hp_.hadamard.enabled) {
-                    prism_fwht_forward(xn, had_buf_, d_m, hp_.hadamard.block_size, hp_.hadamard.find_signs(d_m));
-                    std::memcpy(xn, had_buf_, d_m * sizeof(float));
-                }
-                if (q8k_s && need_qkv_q8k) {
-                    kernels_.quantize_q8_K(xn, pf_q8k_ + static_cast<size_t>(b) * q8k_s, d_m, nullptr, nullptr);
-                }
-                if (q80_s && need_qkv_q80) {
-                    kernels_.quantize_q8_0(xn, pf_q80_ + static_cast<size_t>(b) * q80_s, d_m, nullptr);
-                }
-            }
 
             const uint32_t q_stride = lb.wq.rows;
             { PHASE_BEGIN(pf_prep_ns);
@@ -3181,13 +3268,30 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 const uint32_t q_dim    = hp_.n_heads * kd;
                 const uint32_t z_stride = (ao_dim > q_dim) ? ao_dim : q_dim;
                 if (lb.wq_has_interleaved_gate) {
-                    qb       = q_buf_;
+                    // De-interleave [q|gate] per head into a COMPACT [n_heads*kd]
+                    // slot at pf_q_ + b*q_dim (attention_decode_batch reads
+                    // q_heads with stride n_heads*kd, NOT the raw q_stride =
+                    // 2*n_heads*kd). The old code wrote the deinterleaved Q
+                    // into the single shared q_buf_ while attention read
+                    // pf_q_ - so every Qwen3.5 full-attention layer (models
+                    // with wq_has_interleaved_gate, e.g. Ternary-Bonsai)
+                    // attended with raw interleaved [q|gate] rows, without
+                    // q-norm or RoPE, and generated garbage text. Gate E test 2
+                    // (batched vs single-token prefill) caught this.
+                    // Ordering: token b's raw slot is [2b*q_dim, 2b*q_dim+2*q_dim)
+                    // and the compact slot is [b*q_dim, (b+1)*q_dim); for b>=1
+                    // the compact slot ends at or before the raw slot start, so
+                    // processing tokens ascending never clobbers unread data.
+                    // Within a token, heads go ascending (h reads 2h*kd and
+                    // writes h*kd; memmove covers the h==0 overlap).
+                    float* qb_compact = pf_q_ + static_cast<size_t>(b) * q_dim;
                     float* z = pf_z_gate_ + static_cast<size_t>(b) * z_stride;
                     for (uint32_t h = 0; h < hp_.n_heads; ++h) {
                         const float* src_h = qb_raw + static_cast<size_t>(h) * 2 * kd;
-                        std::memcpy(qb + static_cast<size_t>(h) * kd, src_h, kd * sizeof(float));
                         std::memcpy(z + static_cast<size_t>(h) * kd, src_h + kd, kd * sizeof(float));
+                        std::memmove(qb_compact + static_cast<size_t>(h) * kd, src_h, kd * sizeof(float));
                     }
+                    qb = qb_compact;
                 }
                 if (lb.k_bias_f32) {
                     for (uint32_t i = 0; i < k_dim; ++i) kb[i] += lb.k_bias_f32[i];
@@ -3296,7 +3400,17 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 }
             }
         } else {
-            for (uint32_t b = 0; b < B; ++b) {
+            PHASE_BEGIN(pf_recurrent_ns);
+            // Default ON: verified hash-identical vs the sequential path (+24.5%
+            // prefill on Qwen3.5-9B, +51.3% on the synthetic GDN fixture).
+            // MOKSHA_PF_GDN=0 or MOKSHA_NO_PF_GDN=1 falls back to the serial loop.
+            const char* batch_gdn=std::getenv("MOKSHA_PF_GDN");
+            const char* no_gdn=std::getenv("MOKSHA_NO_PF_GDN");
+            const bool gdn_on=!(batch_gdn && *batch_gdn=='0') && !(no_gdn && *no_gdn!='0');
+            const bool batched=gdn_on && prefill_gdn(lb,B,base_pos);
+            if(batched) ++g_ephase.pf_gdn_batches;
+            else g_ephase.pf_serial_rows+=B;
+            if(!batched) for (uint32_t b = 0; b < B; ++b) {
                 float* hb = pf_h_ + static_cast<size_t>(b) * d_m;
                 // Trace the armed position only: earlier prompt tokens are compared
                 // elsewhere against a reference's single-pass prefill, which is different
@@ -3308,6 +3422,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 for (uint32_t i = 0; i < d_m; ++i) hb[i] += proj_out_[i];
                 if (tr_b) trace::tensor("h_after_attn", l, hb, d_m, base_pos + b);
             }
+            PHASE_END(pf_recurrent_ns);
         }
 
         // --------------------------------------------------------------------
@@ -3327,7 +3442,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
 
             if (!dense_store_.is_streamed(l) || leased) {
                 const uint32_t n_ff        = eff_lb.w_up.rows;
-                const ActKind  act         = eff_lb.w_gate.ptr ? hp_.act_kind : ActKind::RELU2;
+                const ActKind  act         = (eff_lb.w_gate.ptr || hp_.act_kind == ActKind::GELU) ? hp_.act_kind : ActKind::RELU2;
                 const bool     need_up_q8k = ggml_uses_q8_K(eff_lb.w_up.type) || (eff_lb.w_gate.ptr && ggml_uses_q8_K(eff_lb.w_gate.type));
                 const bool     need_up_q80 = ggml_uses_q8_0(eff_lb.w_up.type) || (eff_lb.w_gate.ptr && ggml_uses_q8_0(eff_lb.w_gate.type));
                 const uint32_t dm_q8k      = (d_m % QK_K == 0) ? (d_m / QK_K) : 0u;
@@ -3419,6 +3534,51 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             }
             PHASE_END(pf_prep_ns); }
 
+            PHASE_BEGIN(pf_routes_ns);
+            // Project the shared expert before per-token routing. Keep the
+            // sigmoid and residual addition at the original point, before
+            // the routed expert reduction. Inputs stay in pf_ffn_in_.
+            // Default ON: hash-identical on Tiny-Moe and pf_matrix MoE fixtures.
+            // MOKSHA_PF_SHARED=0 or MOKSHA_NO_PF_SHARED=1 disables.
+            const char* sh=std::getenv("MOKSHA_PF_SHARED");
+            const char* no_sh=std::getenv("MOKSHA_NO_PF_SHARED");
+            const bool shared_on=!(sh && *sh=='0') && !(no_sh && *no_sh!='0');
+            const uint32_t width=lb.w_up.rows;
+            const bool share=shared_on && !trace_on_ && !trace::enabled() &&
+                !hp_.hadamard.enabled && B>=4 && lb.w_up.ptr && lb.w_gate.ptr && lb.w_down.ptr &&
+                width && width<=hp_.n_ff && width%256==0 && width<=16384 && d_m%256==0 &&
+                lb.w_gate.rows==width && lb.w_gate.cols==d_m && lb.w_up.cols==d_m &&
+                lb.w_down.cols==width && lb.w_down.rows==d_m && hp_.act_kind!=ActKind::RELU2;
+            if(share) {
+                PHASE_BEGIN(pf_shared_ns);
+                ++g_ephase.pf_shared_batches;
+                const bool nk=ggml_uses_q8_K(lb.w_up.type)||ggml_uses_q8_K(lb.w_gate.type);
+                const bool n0=ggml_uses_q8_0(lb.w_up.type)||ggml_uses_q8_0(lb.w_gate.type);
+                for(unsigned b=0;b<B;++b){
+                    const auto* x=pf_ffn_in_+size_t(b)*d_m;
+                    if(nk) kernels_.quantize_q8_K(x,pf_q8k_+size_t(b)*(d_m/256),d_m,nullptr,nullptr);
+                    if(n0) kernels_.quantize_q8_0(x,pf_q80_+size_t(b)*(d_m/32),d_m,nullptr);
+                }
+                parallel_gemm_gate_up(lb.w_gate,lb.w_up,hp_.act_kind,pf_ffn_in_,d_m,
+                    pf_q8k_,pf_q80_,pf_ffn_gate_,pf_ffn_up_,width,B);
+                const bool skip=ard_.mode()!=MOKSHA_ARD_OFF && !lb.w_down.hadamard_fwd;
+                const bool dn0=ggml_uses_q8_0(lb.w_down.type);
+                uint64_t masks[kPrefillChunk]{};
+                for(unsigned b=0;b<B;++b){
+                    const auto* x=pf_ffn_gate_+size_t(b)*width;
+                    auto* m=skip?masks+b:nullptr;
+                    if(dn0) kernels_.quantize_q8_0(x,pf_q80_+size_t(b)*(width/32),width,m);
+                    else if(skip || ggml_uses_q8_K(lb.w_down.type))
+                        kernels_.quantize_q8_K(x,pf_q8k_+size_t(b)*(width/256),width,m,nullptr);
+                    if(skip) {
+                        stats_.ard_panels_total+=width/256;
+                        for(unsigned p=0;p<width/256;++p) stats_.ard_panels_omitted+=(masks[b]>>p)&1;
+                    }
+                }
+                parallel_gemm(lb.w_down,pf_ffn_gate_,width,pf_q8k_,pf_q80_,pf_ffn_out_,d_m,B,
+                    skip?masks:nullptr);
+                PHASE_END(pf_shared_ns);
+            }
             const bool uma_routed =
                 (lb.w_router.type == GgmlType::F32) &&
                 !lb.w_router.hadamard_fwd &&
@@ -3446,7 +3606,21 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                                                       /*freeze_state=*/true, nullptr, nullptr);
                 record_route_trace(sel, hp_.n_experts_used);
 
-                execute_shared_expert(l, base_pos + b, /*is_prefill=*/true, lb, x_in, pf_h_l2[b], hb);
+                { PHASE_BEGIN(pf_shared_ns);
+                if(share) {
+                    float scale=1.f;
+                    const auto& w=lb.w_shexp_gate_inp;
+                    if(w.ptr) {
+                        float raw=0.f;
+                        const float* x=prepare_act_for_weights(x_in,d_m,w.hadamard_fwd,false,
+                            ggml_uses_q8_K(w.type),ggml_uses_q8_0(w.type));
+                        kernels_.gemv_rows(w.type,w.ptr,x,act_q8k_,act_q80_,&raw,1,d_m,0ULL,false);
+                        scale=1.f/(1.f+std::exp(-raw));
+                    }
+                    const auto* y=pf_ffn_out_+size_t(b)*d_m;
+                    for(unsigned i=0;i<d_m;++i) hb[i]+=scale*y[i];
+                } else execute_shared_expert(l, base_pos + b, true, lb, x_in, pf_h_l2[b], hb);
+                PHASE_END(pf_shared_ns); }
 
                 if (lb.ffn_exps_in_hadamard && hp_.hadamard.enabled) {
                     prism_fwht_forward(x_in, had_buf_, d_m, hp_.hadamard.block_size,
@@ -3455,6 +3629,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 }
             }
 
+            PHASE_END(pf_routes_ns);
             PHASE_BEGIN(pf_moe_ns);
             execute_moe_prefill_layer_major(
                 l, B, hp_, kernels_, pool_, physical_store_, pf_routes_, pf_ffn_in_,
@@ -3497,6 +3672,11 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
     uint32_t       offset  = 0;
 
     static const bool kPfTrace = [](){ const char* v = std::getenv("MOKSHA_TRACE"); return v && v[0] == '1'; }();
+    // Keep decode counters separate. Previous reports accumulated prior requests.
+    const auto saved_moe=moe_phase_timing();
+    moe_phase_timing()={};
+    const auto saved_phases=g_ephase;
+    g_ephase={};
     const uint64_t pf_ns_begin = kPfTrace ? pal::monotonic_ns() : 0;
 
     while (offset < n_tokens) {
@@ -3564,27 +3744,37 @@ moksha_status_t MokshaEngine::prefill(const int32_t* tokens, uint32_t n_tokens,
                        fmq = g_ephase.pf_ffn_midq_ns;
         const uint64_t akv = g_ephase.pf_attn_kv_ns, asd = g_ephase.pf_attn_sd_ns;
         const uint64_t plm = g_ephase.pf_logits_ns;
-        const double tot_ms = (qkv + attn + wo + ffn + moe + prep + plm) * 1e-6;
+        const double tot_ms = (qkv + attn + wo + ffn + moe + prep + plm + g_ephase.pf_recurrent_ns + g_ephase.pf_routes_ns) * 1e-6;
         const double wall_ms = (pal::monotonic_ns() - pf_ns_begin) * 1e-6;
         std::fprintf(stderr, "\n[SHERLOCK-PF] prefill rows=%u chunks=%u wall=%.1fms phases-sum=%.1fms\n"
                              "  qkv_gemm  : %8.1fms (%5.1f%%)\n"
-                             "  attn/loop : %8.1fms (%5.1f%%)  { kv_store %7.1f | attn_batch %7.1f } <-- batched dispatch (see d3dd4e5)\n"
+                             "  attn/loop : %8.1fms (%5.1f%%)  { kv_store %7.1f | attn_batch %7.1f }\n"
                              "  wo_gemm   : %8.1fms (%5.1f%%)\n"
                              "  ffn_gemm  : %8.1fms (%5.1f%%)  { gate_up %8.1f | mid_q %8.1f | down %8.1f }\n"
                              "  moe_block : %8.1fms (%5.1f%%)\n"
                              "  prep(norm): %8.1fms (%5.1f%%)\n"
                              "  logits_gemv: %7.1fms (last chunk, outside chunks)\n",
                      g_ephase.pf_rows, g_ephase.pf_chunks, wall_ms, tot_ms,
-                     qkv * 1e-6,  qkv  * 100.0 / (tot_ms * 1e6 + 1e-9),
-                     attn * 1e-6, attn * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     qkv * 1e-6,  qkv  * 100.0 / (wall_ms * 1e6 + 1e-9),
+                     attn * 1e-6, attn * 100.0 / (wall_ms * 1e6 + 1e-9),
                      akv * 1e-6, asd * 1e-6,
-                     wo * 1e-6,   wo   * 100.0 / (tot_ms * 1e6 + 1e-9),
-                     ffn * 1e-6,  ffn  * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     wo * 1e-6,   wo   * 100.0 / (wall_ms * 1e6 + 1e-9),
+                     ffn * 1e-6,  ffn  * 100.0 / (wall_ms * 1e6 + 1e-9),
                      fgu * 1e-6,  fmq * 1e-6, fdn * 1e-6,
-                     moe * 1e-6,  moe  * 100.0 / (tot_ms * 1e6 + 1e-9),
-                     prep * 1e-6, prep * 100.0 / (tot_ms * 1e6 + 1e-9),
+                     moe * 1e-6,  moe  * 100.0 / (wall_ms * 1e6 + 1e-9),
+                     prep * 1e-6, prep * 100.0 / (wall_ms * 1e6 + 1e-9),
                      plm * 1e-6);
+        std::fprintf(stderr,"  hybrid_ms=%.3f gdn_batches=%u serial_hybrid_rows=%u routes_incl_shared_ms=%.3f shared_ms=%.3f shared_batches=%u other_ms=%.3f (percent of wall)\n",
+            g_ephase.pf_recurrent_ns*1e-6,g_ephase.pf_gdn_batches,g_ephase.pf_serial_rows,
+            g_ephase.pf_routes_ns*1e-6,g_ephase.pf_shared_ns*1e-6,g_ephase.pf_shared_batches,wall_ms-tot_ms);
     }
+    if(kPfTrace && hp_.is_moe()) {
+        const auto& m=moe_phase_timing();
+        std::fprintf(stderr,"  routed_groups=%u up_ms=%.3f down_ms=%.3f acquire_ms=%.3f mid_quant_ms=%.3f\n",
+            m.moe_pf_grouped,m.moe_pf_up_ns*1e-6,m.moe_pf_down_ns*1e-6,m.moe_pf_acquire_ns*1e-6,m.moe_pf_quant_ns*1e-6);
+    }
+    moe_phase_timing()=saved_moe;
+    g_ephase=saved_phases;
     if (physical_store_.consume_io_error() || dense_store_.consume_io_error()) {
         std::snprintf(last_err_, sizeof(last_err_), "Disk I/O read failure during prefill");
         return MOKSHA_ERR_IO;

@@ -358,7 +358,7 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                 if ((b / 8) < 64 && ((exact_zero_mask >> (b / 8)) & 1ULL)) continue;
                 const float dx = fp16_to_fp32(x_q80[b].d);
                 const __m256i xv = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(x_q80[b].qs));
-                auto row_dot = [&](const uint8_t* wr) -> float {
+                auto row_dot = [&](const uint8_t* wr) MOKSHA_TARGET_AVX2 -> float {
                     float dw=0.0f,mw=0.0f; uint32_t qh_u32=0; const uint8_t* qs_ptr=nullptr;
                     if (w_type == GgmlType::Q5_0) { const auto* wb=reinterpret_cast<const block_q5_0*>(wr)+b; dw=fp16_to_fp32(wb->d); std::memcpy(&qh_u32,wb->qh,sizeof(uint32_t)); qs_ptr=wb->qs; }
                     else { const auto* wb=reinterpret_cast<const block_q5_1*>(wr)+b; dw=fp16_to_fp32(wb->d); mw=fp16_to_fp32(wb->m); std::memcpy(&qh_u32,wb->qh,sizeof(uint32_t)); qs_ptr=wb->qs; }
@@ -712,7 +712,7 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                         _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb[b].qs + 40)));
                     for (int n = 0; n < 5; ++n) {
                         const __m128i p = _mm_set1_epi16(static_cast<short>(kPow3[n]));
-                        const auto mag = [&](const __m128i q) {
+                        const auto mag = [&](const __m128i q) MOKSHA_TARGET_AVX2 {
                             return _mm_srli_epi16(
                                 _mm_mullo_epi16(
                                     _mm_and_si128(_mm_mullo_epi16(q, p), m_byte), mul3), 8);
@@ -802,7 +802,7 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
             float total = 0.0f;
             alignas(32) uint8_t u0[128], u1[128];
             size_t b = 0;
-            auto unpack = [&](size_t blk, uint8_t* u_trits) {
+            auto unpack = [&](size_t blk, uint8_t* u_trits) MOKSHA_TARGET_AVX2 {
                 {
                     const __m256i q16w = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i*)wb[blk].qs));
                     const __m128i q8w  = _mm_cvtepu8_epi16(_mm_loadl_epi64((const __m128i*)(wb[blk].qs + 16)));
@@ -823,7 +823,7 @@ MOKSHA_TARGET_AVX2 bool avx2_lut_gemv_rows(GgmlType w_type, const void* w_rows,
                     }
                 }
             };
-            auto dot = [&](size_t blk, const uint8_t* u_trits) {
+            auto dot = [&](size_t blk, const uint8_t* u_trits) MOKSHA_TARGET_AVX2 {
                 const float dwb = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(wb[blk].d)));
                 for (int j = 0; j < 4; ++j) {
                     const __m256i wu = _mm256_load_si256((const __m256i*)(u_trits + j * 32));
