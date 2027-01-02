@@ -1707,3 +1707,96 @@ Real-model evidence (Ministral-3-3B IQ3_M):
 - Full suite: ctest 52/52 passed (including Gate M3 36/36); s1-mini
   24-token prompt512 hash unchanged
   `D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26`.
+
+### 14.40 Prefill kernel rewrite: 2-row Q4_K/IQ3_S/Q6_K batch GEMM, 8-key attention tile, update8 (2027-01-02)
+
+Target: the prefill gap vs llama.cpp. Baseline on s1-mini-IQ3_M (12T,
+1724 tokens): wall 5843-6862 ms; phases qkv_gemm ~980-1092 ms,
+attn/loop ~1867-2279 ms (attn_batch ~1793-2279), wo_gemm ~482-552 ms,
+ffn_gemm ~2229-2434 ms (gate_up ~1480-1635, down ~749-844),
+prep(norm) ~182-233 ms. 512 tokens: wall ~1400-1538 ms.
+
+Changes (all bit-exact vs the B=1 GEMV and single-token prefill contracts):
+
+1. **`src/kv/prefill_rows4.h` - `update8`**: was two `update4` calls
+   (two scalar score-scale loops). Now one AVX multiply for the score scale,
+   one shared max/exp loop, then per-row update with the same arithmetic and
+   rescale condition. Microbenchmark (`bench_update.cpp`, 2000 randomized
+   trials incl. rescales, 0 mismatches): 13.5 -> 7.4 ns/key (1.8x).
+2. **`src/kv/kv_cache.cpp` - packed 8-row attention**: the ROTO4 value
+   accumulator now processes 8 keys per tile (`madd8_tile_roto<8>`) instead
+   of 4 when no key in the tile raises any row's running max; the existing
+   4-key tile and one-key fallbacks remain for the tail and for raised-max
+   tiles. Same per-element FMA order (ascending key index), bit-identical.
+   Pairs vs base f2b483f on s1-mini 1724 tok (5 pairs): attn_batch
+   2279.2 -> 2012.7 ms paired median (-303.1 ms, -13.30%).
+3. **`src/kernels/x86_avx2_vnni/gemv_vnni.cpp` - Q4_K batch kernel**:
+   two weight rows x four tokens per pass; each activation block is loaded
+   once and used by both rows (8 accumulators). Per-row integer sums and
+   per-superblock fp32 update order unchanged.
+4. **`src/kernels/x86_avx2_vnni/gemv_vnni.cpp` - IQ3_S batch kernel**:
+   two weight rows x four tokens per pass; the four activation loads and
+   `psignb`/`maddubs`/`madd` chain per row are unchanged in order, integer
+   reduction regrouped only (exact); double accumulation per superblock
+   ascending.
+5. **`src/kernels/x86_avx2_vnni/gemv_vnni.cpp` - Q6_K batch kernel**: two
+   weight rows x four tokens. Replaces the per-token `mullo_epi32` +
+   `set_epi32` scale/bias construction with a pre-built int16 scale vector
+   `[s_lo x8 | s_hi x8]` used as the `madd_epi16` multiplier and one
+   `madd_epi16(-32*scales, bsums)` correction per token. Same integer dot
+   and same `totals[t] += (dw * xb.d) * (float)isum` ascending-sb float
+   order.
+
+Kernel probe evidence (`probe_gemm2`, B=64, 12 threads, bit-exactness check
+`bits=1` against `gemv_rows` on every shape):
+- Q4_K paired A/B (5 pairs, inner 5): rows=1024 k=3072 tile32 470.17 ->
+  515.43 GF/s (+9.63%); rows=1536 k=8960 tile32 420.84 -> 472.81 (+12.35%);
+  rows=8960 k=1536 tile64 510.15 -> 541.38 (+6.12%).
+- IQ3_S paired A/B (7 pairs, inner 5): rows=6144 k=1024 tile64 420.20 ->
+  438.67 GF/s (+4.40%); rows=2048 k=1024 tile64 401.73 -> 415.15 (+3.34%);
+  rows=1024 k=3072 tile32 431.29 -> 438.91 (+1.77%).
+- Q6_K single-shot 12T: rows=3072 k=1024 409.12 -> 432.31 GF/s; rows=1024
+  k=3072 395.34 -> 456.83 GF/s; rows=1536 k=8960 407.72 -> 420.68 GF/s.
+  (The engine-level Q6_K win below is larger because the old branch's
+  per-token zero-mask check inside the token loop cost much more than the
+  probe's nullptr-mask path.)
+
+Engine-level paired A/B (interleaved A/B, PHASE timers, `ab_phases.py`):
+- s1-mini IQ3_M, 1724-token prompt, base f2b483f vs final, 5 pairs:
+  wall 6862.0 -> 6460.1 ms, paired median **-426.7 ms (-6.22%)**;
+  attn_batch -303.1 ms (-13.30%); qkv -12.5 ms (-1.14%); wo -5.3 ms
+  (-0.96%); gate_up -36.0 ms (-2.20%); down -27.0 ms (-3.20%); prep -7.6 ms
+  (-3.26%). The wall delta is explained by the sum of phase deltas
+  (~-392 ms) plus noise.
+- s1-mini IQ3_M, 512-token prompt, 5 pairs: wall -6.16% median (noisy host;
+  A had two outliers), attn_batch -20.31%.
+- smolcode-coder-cpp-1.5b-q4_k_m (Q4_K_M, ffn_down + v are Q6_K), 512-token
+  prompt, 3 pairs: wall 5059.8 -> 3477.7 ms, paired median **-1458.7 ms
+  (-28.83%)**; down (Q6_K) 2028.5 -> 996.9 ms (-49.66%); gate_up (Q4_K)
+  2222.9 -> 1782.2 ms (-16.29%); qkv 269.1 -> 227.3 ms (-15.31%);
+  attn_batch 180.9 -> 141.9 ms (-19.24%).
+
+Correctness / gates after the final build:
+- ctest 52/52 passed (incl. Gate M3 36/36, Gate P3 22/22, Gate BN 29/29);
+  test_prefill_tile PASS; test_pf_math PASS; test_gateA_kernels PASS;
+  test_iq_kernels PASS; kernel selfcheck ALL PASS; kernel harness B=8 and
+  B=64 parity: 58 `[OK]` lines, 0 WARN/FAIL.
+- s1-mini 24-token prompt512 hash unchanged:
+  `D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26`.
+- Byte-identical 16-token greedy output vs base binary on 8 models:
+  s1-mini-IQ3_M, smolcode Q4_K_M, Ternary-Bonsai PTQ1_0, BitNet TQ2_0,
+  Llama-3.2-1B Q8_0, Tiny-Moe Q4_K_M, Phi-3-mini IQ2_XXS, Ministral-3
+  IQ3_M.
+
+Rejected experiments (not kept):
+- Q4_K 8-token blocking (1 row x 8 tokens): slower at 12T
+  (Q4_K 1024x3072 tile32 -10.7%, 1024x2048 tile32 -15.6%) - register
+  pressure/spills. Reverted.
+- IQ3_S manual unroll + hoisted `scale_v[8]`: 6144x1024 -1.31% (noise,
+  compiler was already unrolling both loops). Reverted.
+- 16-key attention tile (`madd8_tile_roto<16>`): attn_batch +0.8%, wall
+  +1.8% vs 8-key tile. Reverted to 8-key tile + 4-key + 1-key tail.
+- KV cache prefetching in the 8-key tile loop: attn_batch median -1.9% but
+  extreme run-to-run variance on this host, not reproduceable. Reverted.
+- Reverse tile dispatch order (largest token tiles first): attn_batch -0.6%
+  (noise). Reverted.
