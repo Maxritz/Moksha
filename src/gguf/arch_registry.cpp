@@ -776,8 +776,10 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     out_hp->yarn_beta_slow = get_f32_or(gguf, key, out_hp->yarn_beta_slow);
     make_key(key, sizeof(key), arch, "rope.scaling.yarn_log_multiplier");
     out_hp->yarn_log_mul = get_f32_or(gguf, key, out_hp->yarn_log_mul);
-    make_key(key, sizeof(key), arch, "attention.temperature_scale");
-    out_hp->attn_temp_scale = get_f32_or(gguf, key, out_hp->attn_temp_scale);
+    if (out_hp->family == ArchFamily::MISTRAL3) {
+        make_key(key, sizeof(key), arch, "attention.temperature_scale");
+        out_hp->attn_temp_scale = get_f32_or(gguf, key, out_hp->attn_temp_scale);
+    }
     // YaRN net cos/sin scale: llama.cpp computes yarn_attn_factor from
     // (factor, yarn_log_multiplier) and cancels ggml's re-application of
     // (1 + 0.1*log(factor)), so the net mscale is:
@@ -786,6 +788,8 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     // multiplied by rope.scaling.attn_factor (default 1).
     // For mistral3 (factor=16, log_mul=1) this is exactly 1.0.
     if (out_hp->rope_yarn) {
+        // llama.cpp defaults n_ctx_orig_yarn to n_ctx_train when the key is absent.
+        if (out_hp->rope_orig_ctx == 0) out_hp->rope_orig_ctx = out_hp->n_ctx_train;
         const float factor = (out_hp->rope_freq_scale > 1e-8f)
                                    ? (1.0f / out_hp->rope_freq_scale) : 1.0f;
         auto get_mscale = [](float scale, float mscale) -> float {
