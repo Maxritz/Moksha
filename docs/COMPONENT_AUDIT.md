@@ -1628,5 +1628,3 @@ Measured (s1-mini IQ3_M, 12T, seed 42):
   loop): probe results mixed/noisy (e.g. 1024x1024 tile32 436/431/452 ->
   486/484/443 GF/s; 1024x2048 tile32 442/539/512 -> 403/504/477), no clear win,
   reverted.
-- 1443? no.
-x
