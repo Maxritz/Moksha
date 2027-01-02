@@ -3,6 +3,7 @@
 
 #include <vector>
 #include <cstdint>
+#include <cmath>
 #include "include/moksha.h"
 #include "src/ard/ard_directory.h"
 #include "src/core/arena.h"
@@ -10,6 +11,7 @@
 #include "src/core/threadpool.h"
 #include "src/core/topology.h"
 #include "src/gguf/arch_registry.h"
+#include "src/core/rope_scaling.h"
 #include "src/gguf/gguf_reader.h"
 #include "src/kernels/dispatch.h"
 #include "src/kernels/vulkan/vk_loader.h"
@@ -366,6 +368,24 @@ private:
             return bindings_.rope_factors_long;
         }
         return bindings_.rope_factors_short;
+    }
+    // RoPE application with the model's scaling metadata: optional LongRoPE
+    // factors (Phi-3 128k) and optional YaRN (Mistral-3).
+    void apply_rope(float* qk, uint32_t n_heads, uint32_t head_dim, uint32_t rope_dim,
+                     uint32_t pos) const noexcept {
+        rope_inplace_scaled(kernels_, qk, n_heads, head_dim, rope_dim, pos,
+                             hp_.rope_freq_base, hp_.rope_freq_scale, hp_.rope_neox,
+                             active_rope_factors(), hp_.rope_attn_factor,
+                             hp_.rope_yarn, hp_.rope_orig_ctx,
+                             hp_.yarn_beta_fast, hp_.yarn_beta_slow);
+    }
+    // Mistral-3 attention temperature scaling: per-position multiplier on Q,
+    // log(floor(pos / floor_scale) + 1) * temperature_scale + 1 with
+    // floor_scale = original_context_length (or context_length when absent).
+    float attn_temp_scale_at(uint32_t pos) const noexcept {
+        if (hp_.attn_temp_scale == 0.0f) return 1.0f;
+        const uint32_t floor_scale = hp_.rope_orig_ctx ? hp_.rope_orig_ctx : hp_.n_ctx_train;
+        return moksha::attn_temp_scale_at(pos, hp_.attn_temp_scale, floor_scale);
     }
     GgufReader        gguf_;
     ModelHParams      hp_{};

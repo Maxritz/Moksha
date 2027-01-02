@@ -1,5 +1,6 @@
 #include "src/kernels/dispatch.h"
 #include "src/core/fast_exp.h"
+#include "src/core/rope_scaling.h"
 #include "src/kernels/ggml_iq_tables.h"
 #include <cmath>
 #include <vector>
@@ -1566,15 +1567,18 @@ const KernelTable& get_scalar_kernels() noexcept {
 
 void rope_inplace_scaled(const KernelTable& kt, float* qk, uint32_t n_heads, uint32_t head_dim,
                          uint32_t rope_dim, uint32_t pos, float freq_base, float freq_scale,
-                         bool neox_style, const float* freq_factors, float attn_factor) noexcept {
-    if (freq_scale == 1.0f && freq_factors == nullptr && attn_factor == 1.0f) {
+                         bool neox_style, const float* freq_factors, float attn_factor,
+                         bool yarn, uint32_t n_ctx_orig,
+                         float yarn_beta_fast, float yarn_beta_slow) noexcept {
+    if (freq_scale == 1.0f && freq_factors == nullptr && attn_factor == 1.0f && !yarn) {
         kt.rope_inplace(qk, n_heads, head_dim, rope_dim, pos, freq_base, neox_style);
         return;
     }
 #if defined(__x86_64__) || defined(_M_X64)
     if (kt.rope_inplace == &avx2_rope_inplace) {
         avx2_rope_inplace_scaled(qk, n_heads, head_dim, rope_dim, pos, freq_base, freq_scale,
-                                  neox_style, freq_factors, attn_factor);
+                                  neox_style, freq_factors, attn_factor, yarn, n_ctx_orig,
+                                  yarn_beta_fast, yarn_beta_slow);
         return;
     }
 #endif
@@ -1583,13 +1587,29 @@ void rope_inplace_scaled(const KernelTable& kt, float* qk, uint32_t n_heads, uin
     const uint32_t half = rdim / 2;
     const float pos_f = static_cast<float>(pos);
     const float eff_pos = pos_f * freq_scale;
+    // YaRN correction dims (llama.cpp ggml_rope_yarn_corr_dims, truncate=true).
+    float corr0 = 0.0f, corr1 = 0.0f;
+    if (yarn) yarn_corr_dims(rdim, n_ctx_orig, freq_base, yarn_beta_fast, yarn_beta_slow,
+                              &corr0, &corr1);
     for (uint32_t h = 0; h < n_heads; ++h) {
         float* v = qk + static_cast<size_t>(h) * head_dim;
         for (uint32_t i = 0; i < half; ++i) {
             const float freq0 = std::pow(freq_base, -2.0f * static_cast<float>(i) / static_cast<float>(rdim));
-            const float angle = freq_factors
-                                     ? (((pos_f * freq0) / freq_factors[i]) * freq_scale)
-                                     : (eff_pos * freq0);
+            float angle;
+            if (yarn) {
+                float theta_extrap = pos_f * freq0;
+                if (freq_factors) theta_extrap /= freq_factors[i];
+                const float theta_interp = freq_scale * theta_extrap;
+                float y = (static_cast<float>(i) - corr0) / std::max(0.001f, corr1 - corr0);
+                if (y < 0.0f) y = 0.0f;
+                if (y > 1.0f) y = 1.0f;
+                const float ramp = 1.0f - y;
+                angle = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+            } else if (freq_factors) {
+                angle = ((pos_f * freq0) / freq_factors[i]) * freq_scale;
+            } else {
+                angle = eff_pos * freq0;
+            }
             float c = std::cos(angle);
             float s = std::sin(angle);
             if (attn_factor != 1.0f) {

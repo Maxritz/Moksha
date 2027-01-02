@@ -534,6 +534,13 @@ struct SynthModelSpec {
     bool        phi3_rope_scaling  = false;
     uint32_t    phi3_rope_orig_ctx = 4096u;
     float       phi3_rope_attn_factor = 1.190238118171692f;
+    // Mistral-3 / Ministral-3 YaRN + attention temperature scaling metadata:
+    // writes rope.freq_base=1e6, rope.scaling.type="yarn", factor=16,
+    // original_context_length, yarn_beta_fast/slow, yarn_log_multiplier and
+    // attention.temperature_scale.
+    bool        mistral3_yarn      = false;
+    uint32_t    mistral3_orig_ctx  = 16384u;
+    float       attn_temp_scale    = 0.1f;
 
     // Test-only: extra tensors that are NOT part of any contract, written on top of a
     // complete, loadable model. They model the real case Gate AN exists for -- a newer
@@ -610,7 +617,7 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     b.add_kv_u32(k("attention.value_length"), vd);
     b.add_kv_u32(k("feed_forward_length"), s.n_ff);
     b.add_kv_f32(k("attention.layer_norm_rms_epsilon"), 1e-5f);
-    b.add_kv_f32(k("rope.freq_base"), 10000.0f);
+    b.add_kv_f32(k("rope.freq_base"), s.mistral3_yarn ? 1000000.0f : 10000.0f);
     if (s.rope_dim > 0) b.add_kv_u32(k("rope.dimension_count"), s.rope_dim);
     if (s.swa_window > 0) b.add_kv_u32(k("attention.sliding_window"), s.swa_window);
     if (s.irope_stride > 0) b.add_kv_u32(k("no_rope_layer_step"), s.irope_stride);
@@ -633,6 +640,15 @@ inline bool write_synthetic_model_gguf(const char* path, const SynthModelSpec& s
     if (s.phi3_rope_scaling) {
         b.add_kv_u32(k("rope.scaling.original_context_length"), s.phi3_rope_orig_ctx);
         b.add_kv_f32(k("rope.scaling.attn_factor"), s.phi3_rope_attn_factor);
+    }
+    if (s.mistral3_yarn) {
+        b.add_kv_str(k("rope.scaling.type"), "yarn");
+        b.add_kv_f32(k("rope.scaling.factor"), 16.0f);
+        b.add_kv_u32(k("rope.scaling.original_context_length"), s.mistral3_orig_ctx);
+        b.add_kv_f32(k("rope.scaling.yarn_beta_fast"), 32.0f);
+        b.add_kv_f32(k("rope.scaling.yarn_beta_slow"), 1.0f);
+        b.add_kv_f32(k("rope.scaling.yarn_log_multiplier"), 1.0f);
+        b.add_kv_f32(k("attention.temperature_scale"), s.attn_temp_scale);
     }
     if (s.zc_override >= 0) {
         b.add_kv_u32("moksha.zero_centered_rmsnorm", s.zc_override ? 1u : 0u);

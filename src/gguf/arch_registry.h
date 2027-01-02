@@ -53,7 +53,8 @@ enum class ArchFamily : uint8_t {
     QWEN35_MOE      = 19, // Qwen 3.5 MoE Hybrid (3:1 Gated DeltaNet + Full Attention + Sparse MoE + NextN MTP)
     FALCON_H1       = 20, // Falcon-H1 / parallel attention + Mamba-2 hybrid
     BITNET           = 21, // BitNet b1.58 (dense Llama-like + attn/ffn sub-norms, relu2)
-    PHI3             = 22  // Phi-3 / Phi-4-mini (dense, fused qkv + fused gate/up ffn_up)
+    PHI3             = 22, // Phi-3 / Phi-4-mini (dense, fused qkv + fused gate/up ffn_up)
+    MISTRAL3        = 23  // Mistral-3 / Ministral-3 (dense GQA + YaRN RoPE + attention temp scale)
 };
 
 enum class LayerAttnKind : uint8_t {
@@ -246,6 +247,15 @@ struct ModelHParams {
     // original_context_length (short/long factor threshold). 0 = absent.
     float      rope_attn_factor    = 1.0f;
     uint32_t   rope_orig_ctx       = 0;
+    // YaRN RoPE scaling (Mistral-3 / Ministral-3): rope.scaling.type = "yarn".
+    // beta_fast / beta_slow default 32 / 1 as in llama.cpp.
+    bool       rope_yarn           = false;
+    float      yarn_beta_fast      = 32.0f;
+    float      yarn_beta_slow      = 1.0f;
+    float      yarn_log_mul        = 0.0f;
+    // Mistral-3 attention temperature scaling (attention.temperature_scale):
+    // per-position query scale = log(floor(pos / rope_orig_ctx) + 1) * scale + 1.
+    float      attn_temp_scale     = 0.0f;
     // Phi-3 stores [gate|up] stacked in ffn_up (2*n_ff rows) instead of a
     // separate ffn_gate tensor.
     bool       ffn_up_fused_gate_up = false;

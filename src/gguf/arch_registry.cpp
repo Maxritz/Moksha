@@ -1,4 +1,5 @@
 #include "src/gguf/arch_registry.h"
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -388,6 +389,13 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
         out_hp->family              = ArchFamily::PHI3;
         out_hp->rope_neox           = true;
         out_hp->ffn_up_fused_gate_up = true;
+    } else if (str_eq(arch, "mistral3")) {
+        // Mistral-3 / Ministral-3: dense GQA transformer. llama.cpp lists
+        // LLM_ARCH_MISTRAL3 under NEOX RoPE. YaRN scaling comes from
+        // rope.scaling.type=yarn + factor/original_context_length/yarn_beta_*
+        // and attention.temperature_scale scales Q per position.
+        out_hp->family    = ArchFamily::MISTRAL3;
+        out_hp->rope_neox = false;
     } else if (str_eq(arch, "mixtral")) {
         // Named explicitly. It used to be reached only via the fallthrough below, which
         // meant any unrecognised architecture was silently given Mixtral's layout.
@@ -753,6 +761,44 @@ bool parse_model_hparams(const GgufReader& gguf, ModelHParams* out_hp) noexcept 
     out_hp->rope_attn_factor = get_f32_or(gguf, key, out_hp->rope_attn_factor);
     make_key(key, sizeof(key), arch, "rope.scaling.original_context_length");
     out_hp->rope_orig_ctx = get_u32_or(gguf, key, out_hp->rope_orig_ctx);
+    // YaRN scaling metadata (Mistral-3 / Ministral-3).
+    {
+        GgufStrView rtype{};
+        make_key(key, sizeof(key), arch, "rope.scaling.type");
+        if (gguf.get_str(key, &rtype) && rtype.ptr && rtype.len == 4 &&
+            std::memcmp(rtype.ptr, "yarn", 4) == 0) {
+            out_hp->rope_yarn = true;
+        }
+    }
+    make_key(key, sizeof(key), arch, "rope.scaling.yarn_beta_fast");
+    out_hp->yarn_beta_fast = get_f32_or(gguf, key, out_hp->yarn_beta_fast);
+    make_key(key, sizeof(key), arch, "rope.scaling.yarn_beta_slow");
+    out_hp->yarn_beta_slow = get_f32_or(gguf, key, out_hp->yarn_beta_slow);
+    make_key(key, sizeof(key), arch, "rope.scaling.yarn_log_multiplier");
+    out_hp->yarn_log_mul = get_f32_or(gguf, key, out_hp->yarn_log_mul);
+    make_key(key, sizeof(key), arch, "attention.temperature_scale");
+    out_hp->attn_temp_scale = get_f32_or(gguf, key, out_hp->attn_temp_scale);
+    // YaRN net cos/sin scale: llama.cpp computes yarn_attn_factor from
+    // (factor, yarn_log_multiplier) and cancels ggml's re-application of
+    // (1 + 0.1*log(factor)), so the net mscale is:
+    //   get_mscale(factor, 1) / get_mscale(factor, log_mul)  (if log_mul != 0)
+    //   get_mscale(factor, 1)                                (otherwise)
+    // multiplied by rope.scaling.attn_factor (default 1).
+    // For mistral3 (factor=16, log_mul=1) this is exactly 1.0.
+    if (out_hp->rope_yarn) {
+        const float factor = (out_hp->rope_freq_scale > 1e-8f)
+                                   ? (1.0f / out_hp->rope_freq_scale) : 1.0f;
+        auto get_mscale = [](float scale, float mscale) -> float {
+            return scale <= 1.0f ? 1.0f : (0.1f * mscale * std::log(scale) + 1.0f);
+        };
+        float yarn_mscale;
+        if (out_hp->yarn_log_mul != 0.0f) {
+            yarn_mscale = get_mscale(factor, 1.0f) / get_mscale(factor, out_hp->yarn_log_mul);
+        } else {
+            yarn_mscale = get_mscale(factor, 1.0f);
+        }
+        out_hp->rope_attn_factor *= yarn_mscale;
+    }
 
     make_key(key, sizeof(key), arch, "attention.sliding_window");
     out_hp->swa_window = get_u32_or(gguf, key, out_hp->swa_window);

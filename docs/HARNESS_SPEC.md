@@ -824,7 +824,7 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [x] `E:\Qwen2-1.5B-Instruct.IQ1_M.gguf` 5.5 tok/s 4T (IQ1_M end-to-end).
 - [x] `E:\Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` 2.9 tok/s 6T (MoE).
 - [ ] All supported models benchmarked (prefill+decode, same prompt/settings) and recorded.
-- [ ] Unsupported-arch models: phi3/mistral3/bitnet/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
+- [ ] Unsupported-arch models: dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
 
 ## 14. Optimization loop (per piece)
 For every component above:

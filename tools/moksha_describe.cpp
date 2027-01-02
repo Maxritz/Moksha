@@ -59,6 +59,7 @@ const char* family_name(moksha::ArchFamily f) {
         case ArchFamily::FALCON_H1:       return "FALCON_H1";
         case ArchFamily::BITNET:          return "BITNET";
         case ArchFamily::PHI3:            return "PHI3";
+        case ArchFamily::MISTRAL3:        return "MISTRAL3";
         default:                          return "(unrecognised value)";
     }
 }

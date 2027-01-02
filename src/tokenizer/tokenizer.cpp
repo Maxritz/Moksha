@@ -273,7 +273,8 @@ bool Tokenizer::init(const GgufReader& gguf, StaticArena& arena) noexcept {
     digit_group_ = 0;
     GgufStrView pre_sv{};
     if (gguf.get_str("tokenizer.ggml.pre", &pre_sv)) {
-        if (sv_contains_ci(pre_sv, "qwen") || sv_contains_ci(pre_sv, "deepseek")) {
+        if (sv_contains_ci(pre_sv, "qwen") || sv_contains_ci(pre_sv, "deepseek") ||
+            sv_contains_ci(pre_sv, "tekken")) {
             digit_group_ = 1;
         } else if (sv_contains_ci(pre_sv, "llama") || sv_contains_ci(pre_sv, "smollm")) {
             digit_group_ = 3;

@@ -178,9 +178,10 @@ For each component: **baseline impl** (harness + correctness) -> **candidate imp
 - [x] `E:\Qwen2-1.5B-Instruct.IQ1_M.gguf` 5.5 tok/s 4T (IQ1_M end-to-end).
 - [x] `E:\Unsloth-Ornith-1.5-35B-A3B-UD-Q4_K_XL.gguf` 2.9 tok/s 6T (MoE).
 - [ ] All supported models benchmarked (prefill+decode, same prompt/settings) and recorded.
-- [ ] Unsupported-arch models: mistral3/dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
+- [ ] Unsupported-arch models: dory2/laguna/inkling2_loop/muse-glimmer/qwen4exp/k2-horizon/deepseek4-dspark/dflash family (see TODO).
 - [x] phi3 architecture supported (Phi-3-mini-4k/128k, Phi-4-mini): fused attn_qkv + fused ffn_up [gate|up] + LongRoPE factors/attn_factor; see 14.37, Gate P3.
 - [x] bitnet architecture supported (BitNet b1.58-2B-4T TQ2_0 loads and generates; see 14.22, Gate BN).
+- [x] mistral3 architecture supported (Ministral-3-3B): YaRN RoPE + attention temperature scaling + tekken tokenizer; see 14.39, Gate M3.
 
 ## 15. External engine references (loom / hrx-system)
 Reference: `C:\Users\rr\Desktop\sources\hrx-system` (ROCm/HRX "Loom": compiler + runtime + `loom-serve`), verified working on this box:
@@ -1628,3 +1629,81 @@ Measured (s1-mini IQ3_M, 12T, seed 42):
   loop): probe results mixed/noisy (e.g. 1024x1024 tile32 436/431/452 ->
   486/484/443 GF/s; 1024x2048 tile32 442/539/512 -> 403/504/477), no clear win,
   reverted.
+
+### 14.39 Mistral-3 / Ministral-3 architecture support (2027-01-02)
+
+`E:\Ministral-3-3B-Instruct-2512-Abliterated-Tuned-IQ3_M.gguf` was refused with
+"Unsupported model architecture (architecture mistral3...)". Mistral-3 is a
+dense GQA transformer (26 layers, d_model 3072, 32 heads / 8 kv heads,
+head_dim 128, n_ff 9216, tied embeddings) with three non-Llama features:
+YaRN RoPE scaling, attention temperature scaling and the Tekken tokenizer.
+
+- `ArchFamily::MISTRAL3 = 23` (`src/gguf/arch_registry.h`),
+  `str_eq(arch, "mistral3")` in `src/gguf/arch_registry.cpp`.
+- RoPE type: **NORMAL (pair-interleaved)**, not NEOX. llama.cpp's
+  `llama_model_rope_type()` lists `LLM_ARCH_MISTRAL3` in the
+  `LLAMA_ROPE_TYPE_NORM` group. An NEOX first attempt gave a 512-token
+  window residual of 3.95 vs llama.cpp; NORMAL gives 0.156.
+- New `ModelHParams` fields: `rope_yarn`, `yarn_beta_fast` (32),
+  `yarn_beta_slow` (1), `yarn_log_mul` (0), `attn_temp_scale` (0), plus
+  the existing `rope_orig_ctx` / `rope_attn_factor` / `rope_freq_scale`.
+  Parsed from `<arch>.rope.scaling.type = "yarn"`,
+  `rope.scaling.yarn_beta_fast/slow`, `rope.scaling.yarn_log_multiplier`,
+  `attention.temperature_scale` (plus existing `rope.scaling.factor` ->
+  `rope_freq_scale = 1/factor`, `rope.scaling.original_context_length`,
+  `rope.freq_base`).
+- Net cos/sin mscale replicates llama.cpp's cancellation in
+  `llama-context.cpp` (`get_yarn_attn_factor()` times
+  `1/(1 + 0.1*log(factor))`, cancelled by ggml's
+  `mscale *= 1 + 0.1*log(1/freq_scale)` when `ext_factor != 0`), then
+  multiplied by `rope.scaling.attn_factor`. For factor=16,
+  `yarn_log_multiplier=1` the net factor is exactly 1.0.
+- YaRN in the RoPE kernels (`rope_inplace_scaled` in
+  `src/kernels/ref_scalar.cpp`, `avx2_rope_inplace_scaled` in
+  `src/kernels/x86_avx2_vnni/attn_avx2.cpp`, declarations in
+  `src/kernels/dispatch.h`): optional `yarn`, `n_ctx_orig`,
+  `yarn_beta_fast`, `yarn_beta_slow`; correction dims from
+  `ggml_rope_yarn_corr_dims(..., truncate=true)` via the shared
+  `src/core/rope_scaling.h` (`yarn_corr_dims`), `ramp = 1 - clamp((i -
+  corr0)/max(0.001, corr1 - corr0), 0, 1)`, `theta = theta_interp*(1-ramp)
+  + theta_extrap*ramp`. The 64-entry cos/sin cache key now includes the YaRN
+  parameters.
+- Attention temperature scaling: `src/core/rope_scaling.h`
+  `attn_temp_scale_at(pos, temperature_scale, floor_scale)` =
+  `log(floor(pos/floor_scale) + 1) * temperature_scale + 1` (llama.cpp
+  `llm_graph_input_attn_temp::set_input`, non-power form, `f_attn_temp_offset =
+  0`, `n_attn_temp_floor_scale = n_ctx_orig_yarn`). Applied to Q after RoPE in
+  the single-token path (`src/vm/engine.cpp` ~2201) and the batched prefill
+  loop (~3458). `MokshaEngine::apply_rope` / `attn_temp_scale_at` in
+  `src/vm/engine.h`.
+- Tokenizer: `pre = tekken` now uses digit_group = 1
+  (`src/tokenizer/tokenizer.cpp`), matching llama.cpp's `LLAMA_VOCAB_PRE_TYPE_TEKKEN`
+  (`\p{N}` single-digit split).
+- `tools/moksha_describe.cpp`: family name MISTRAL3.
+- Tests: `tests/synthetic_gguf.h` gained `mistral3_yarn`, `mistral3_orig_ctx`,
+  `attn_temp_scale`; new `tests/test_gate_mistral3.cpp` (Gate M3, 36 checks):
+  hparams (family, NORMAL rope, YaRN metadata, net mscale 1.0, geometry),
+  tensor contract, engine batched-vs-single-token prefill bit-identical with
+  the temperature scale active, `attn_temp_scale_at` boundary values,
+  engine applies the scale only at/above the floor, YaRN kernel vs scalar
+  reference for NORMAL + NEOX with AVX2 and scalar kernels, plain path
+  bit-identical to `kt.rope_inplace`, `yarn_corr_dims`.
+
+Real-model evidence (Ministral-3-3B IQ3_M):
+- vs llama.cpp CPU short prompt ("The capital of France is"): top-1 match,
+  logits cosine 0.9999278, max abs diff 0.26647 (s1-mini same probe: cosine
+  0.99726).
+- vs llama.cpp CPU 512-token window (255 rows, FP16 KV to isolate KV
+  quantisation): top-1 241/255, top-1-in-top-5 255/255, top-100 residual
+  median 0.1561, max 3.8093 (s1-mini same probe: top-1 229/255, top-5
+  255/255, residual median 0.4821, max 1.0204).
+- Greedy 24 tokens at `--temp 0`: llama.cpp
+  `llama-completion.exe -c 4096 -t 12 --temp 0` emits
+  ` Paris. The capital of France is the city of Paris. The capital of France is the city of Paris. Paris is`;
+  Moksha (default ROTO4 KV) emits the identical 24 tokens
+  (`The capital of France is` + the same continuation).
+- Throughput (12T, default, ROTO4): prefill 6 tokens 310 ms, decode 15
+  tokens 1086 ms (model is tiny; short run, NOT a benchmark).
+- Full suite: ctest 52/52 passed (including Gate M3 36/36); s1-mini
+  24-token prompt512 hash unchanged
+  `D0DC47211546ED842E464C137C004E2E0DCA25749BEA52071717C34CED5DDC26`.

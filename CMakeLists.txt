@@ -325,6 +325,7 @@ foreach(t
     test_kv_encode_parity
     test_rope_cache
     test_gate_phi3
+    test_gate_mistral3
 )
     add_executable(${t} tests/${t}.cpp)
     target_link_libraries(${t} PRIVATE moksha_lib)

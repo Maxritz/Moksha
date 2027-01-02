@@ -1,6 +1,7 @@
 #if defined(__x86_64__) || defined(_M_X64)
 
 #include "src/kernels/dispatch.h"
+#include "src/core/rope_scaling.h"
 #include <cmath>
 #include <immintrin.h>
 
@@ -97,13 +98,17 @@ MOKSHA_TARGET_AVX2 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, ui
                                                  uint32_t rope_dim, uint32_t pos, float freq_base,
                                                  float freq_scale, bool neox_style,
                                                  const float* freq_factors,
-                                                 float attn_factor) noexcept {
+                                                 float attn_factor,
+                                                 bool yarn, uint32_t n_ctx_orig,
+                                                 float yarn_beta_fast,
+                                                 float yarn_beta_slow) noexcept {
     const uint32_t rdim = (rope_dim == 0 || rope_dim > head_dim) ? head_dim : (rope_dim & ~1u);
     if (rdim == 0) return;
     const uint32_t half = rdim / 2;
     if (half > 512) {
         rope_inplace_scaled(get_scalar_kernels(), qk, n_heads, head_dim, rdim, pos,
-                            freq_base, freq_scale, neox_style, freq_factors, attn_factor);
+                            freq_base, freq_scale, neox_style, freq_factors, attn_factor,
+                            yarn, n_ctx_orig, yarn_beta_fast, yarn_beta_slow);
         return;
     }
 
@@ -138,25 +143,53 @@ MOKSHA_TARGET_AVX2 void avx2_rope_inplace_scaled(float* qk, uint32_t n_heads, ui
         float    freq_scale = 0.0f;
         const float* freq_factors = nullptr;
         float    attn_factor  = 1.0f;
+        bool     yarn        = false;
+        uint32_t n_ctx_orig  = 0;
+        float    yarn_beta_fast = 0.0f;
+        float    yarn_beta_slow = 0.0f;
         alignas(32) float cos_tbl[512];
         alignas(32) float sin_tbl[512];
     };
     thread_local RopeTrigEntry tl_trig[64];
     RopeTrigEntry& te = tl_trig[pos & 63u];
-    if (te.pos != pos || te.rdim != rdim || te.freq_base != freq_base ||
-        te.freq_scale != freq_scale || te.freq_factors != freq_factors ||
-        te.attn_factor != attn_factor) {
+    bool trig_hit = te.pos == pos && te.rdim == rdim && te.freq_base == freq_base &&
+                     te.freq_scale == freq_scale && te.freq_factors == freq_factors &&
+                     te.attn_factor == attn_factor && te.yarn == yarn;
+    if (trig_hit && yarn) {
+        trig_hit = te.n_ctx_orig == n_ctx_orig && te.yarn_beta_fast == yarn_beta_fast &&
+                   te.yarn_beta_slow == yarn_beta_slow;
+    }
+    if (!trig_hit) {
         te.pos        = pos;
         te.rdim       = rdim;
         te.freq_base  = freq_base;
         te.freq_scale = freq_scale;
         te.freq_factors = freq_factors;
         te.attn_factor  = attn_factor;
+        te.yarn          = yarn;
+        te.n_ctx_orig    = n_ctx_orig;
+        te.yarn_beta_fast = yarn_beta_fast;
+        te.yarn_beta_slow = yarn_beta_slow;
         const float pos_f = static_cast<float>(pos);
         const float eff_pos = pos_f * freq_scale;
+        // YaRN correction dims (llama.cpp ggml_rope_yarn_corr_dims, truncate=true).
+        float corr0 = 0.0f, corr1 = 0.0f;
+        if (yarn) yarn_corr_dims(rdim, n_ctx_orig, freq_base, yarn_beta_fast, yarn_beta_slow,
+                                  &corr0, &corr1);
         for (uint32_t i = 0; i < half; ++i) {
             float angle;
-            if (freq_factors) {
+            if (yarn) {
+                // YaRN: theta_extrap = pos * inv_freq / factor; interpolate between
+                // theta_interp = freq_scale * theta_extrap and theta_extrap by ramp.
+                float theta_extrap = pos_f * tl_cache.inv_freq[i];
+                if (freq_factors) theta_extrap /= freq_factors[i];
+                const float theta_interp = freq_scale * theta_extrap;
+                float y = (static_cast<float>(i) - corr0) / std::max(0.001f, corr1 - corr0);
+                if (y < 0.0f) y = 0.0f;
+                if (y > 1.0f) y = 1.0f;
+                const float ramp = 1.0f - y;
+                angle = theta_interp * (1.0f - ramp) + theta_extrap * ramp;
+            } else if (freq_factors) {
                 // LongRoPE (Phi-3 128k): theta_i = (pos * inv_freq[i]) / factor[i],
                 // then apply freq_scale (identical to llama.cpp's rope cache init
                 // for Phi-3 where freq_scale == 1).
