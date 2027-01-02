@@ -1568,3 +1568,45 @@ Measured (Windows 5600X, 12T):
 - ctest 51/51, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
   Gate BF 4/4, Gate P3 22/22, Gate RR PASS, KV encode parity PASS,
   test_pf_math PASS, pf_compare verify PASS.
+
+### 14.38 Parallel per-token prefill prep loops + KV store (2027-01-01)
+
+SHERLOCK-PF phase breakdown at 1724 tokens showed the serial per-token loops around the batched GEMMs were now significant:
+- `kv_store` 274.7 ms (store_kv over B=64 tokens on main thread)
+- `mid_q` 53.5 ms
+- `attn_batch` prep (`prep(norm)`) 137.4 ms
+- `qkv_prep` (bias+norm+RoPE) 50.5 ms
+- `mid_q` etc.
+
+Implementation in `src/vm/engine.cpp`:
+- New helper `parallel_for_tokens(ThreadPool&, uint32_t B, Fn)` dispatches a per-token function over `pool_.parallel_for_tiles(B, ...)`.
+- `run_prefill_chunk_batched` now runs on the pool (when `B >= 8`, `pool_.num_threads() > 1`, and layer tracing is off):
+  - QKV activation prep (norm + optional Hadamard + q8_K/q8_0 quantize) — serial when Hadamard is enabled (shared `had_buf_`).
+  - Per-token Q/K prep (q/k/v bias, Q/K RMSNorm, RoPE) — serial when `wq_has_interleaved_gate` (the in-place compaction overlaps earlier raw slots).
+  - `store_kv` for all B tokens — serial when `layer_caps_[l] < B` (ring slot collision); otherwise ring slots, exact-island slots and sketch slots are disjoint per position.
+  - WO prep (optional Hadamard + q8_K/q8_0 quantize) — serial when Hadamard is enabled.
+  - FFN gate/up prep (norm + optional Hadamard + quantize) — serial when Hadamard is enabled.
+  - FFN down prep (`mid_q`: optional BitNet sub-norm + optional Hadamard + quantize + zero masks) — serial when Hadamard is enabled; `stats_.ard_panels_*` accumulation moved after the parallel loop.
+
+Measured (s1-mini IQ3_M, 12T, seed 42):
+- SHERLOCK-PF 1724-token prefill: wall 5996.3 ms -> 5131.4 ms.
+  kv_store 274.7 -> 39.7 ms; mid_q 53.5 -> 19.9 ms; prep(norm) 137.4 -> 73.2 ms;
+  qkv_prep 50.5 -> 25.4 ms.
+- Interleaved A/B vs HEAD 7d7c2df binary (5 pairs each, HASH-IDENTICAL):
+  - 512-token prompt: prefill paired median -3.82% (3.8, 3.4, 3.5, 5.3, 4.7);
+    decode noise-level (-1.35%).
+  - 1724-token prompt: prefill paired median -4.22% (4.2, 4.7, 4.3, 4.2, 4.0);
+    decode noise-level (+0.5%).
+- 5-rep medians: 512 tok 1229.29 ms = 416.5 tok/s; 1724 tok 5200.66 ms = 331.5 tok/s
+  (was 365.2 / 291.1 at HEAD).
+- Determinism across thread counts (s1-mini 24-token prompt512):
+  threads=1 61.5 tok/s, 2 125.1, 4 237.7, 6 310.6, 8 307.0, 12 331.3; all
+  hashes identical D0DC4721...
+- All six tracked models byte-identical vs HEAD binary (Llama-3.2-1B Q8_0,
+  MiniCPM5-2B Q4_K_M, Tiny-Moe Q4_K_M, Ternary-Bonsai-2-2B PTQ1_0, BitNet-2B
+  TQ2_0, Qwen3.5-9B Q4_K_M).
+- Batched-vs-single prefill parity on real models (169/170 tokens):
+  s1-mini, Ternary-Bonsai-2-2B, BitNet-2B all cos=1.0000000 max_err=0.000e+00.
+- ctest 51/51, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
+  Gate P3 22/22, Gate BF 4/4, KV encode parity PASS, Gate RR PASS,
+  test_prefill_tile PASS, test_pf_math PASS, pf_compare verify PASS.

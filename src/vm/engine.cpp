@@ -75,6 +75,20 @@ float vec_l2_norm(const float* x, uint32_t n) noexcept {
     return std::sqrt(sq);
 }
 
+// Dispatch a per-token function fn(b) for b in [0, B) across the persistent
+// pool. Used by the serial per-token prep loops (norm/quantize/RoPE/KV store)
+// in run_prefill_chunk_batched. Callers guarantee fn writes only per-token
+// disjoint state and does not touch shared scratch (had_buf_) or tracing.
+template <typename Fn>
+inline void parallel_for_tokens(ThreadPool& pool, uint32_t B, Fn fn) noexcept {
+    struct Ctx { Fn* fn; };
+    Ctx ctx{&fn};
+    pool.parallel_for_tiles(B, [](uint32_t b, uint32_t, void* raw) noexcept {
+        auto* c = static_cast<Ctx*>(raw);
+        (*c->fn)(b);
+    }, &ctx);
+}
+
 // Row tile for a batched GEMM dispatch: pick the tile in {64, 32, 16} that
 // minimises waves * tile (wall-time cost in row-equivalents) across the
 // matrices dispatched together. The previous fixed rule (64 when rows >= 256,
@@ -3273,6 +3287,10 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
     const uint32_t v_dim    = hp_.n_kv_heads * vd;
     const uint32_t ao_dim   = hp_.n_heads * vd;
     const uint32_t n_router = hp_.n_experts + hp_.n_null_experts;
+    // Prefill per-token prep loops (norm/quantize/RoPE/KV store) can run on
+    // the persistent pool when there are enough tokens; disabled for tiny
+    // chunks and when layer tracing is armed (trace writes to one file).
+    const bool par_prep = (B >= 8u) && (pool_.num_threads() > 1u) && !trace::enabled();
 
     for (uint32_t b = 0; b < B; ++b) {
         lookup_token_embd(bindings_.tok_embd, bindings_.tok_embd_hadamard_inv,
@@ -3346,7 +3364,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
 
             const uint32_t q_stride = lb.wq.rows;
             { PHASE_BEGIN(pf_prep_ns);
-            for (uint32_t b = 0; b < B; ++b) {
+            auto prep_qkv_token = [&](uint32_t b) noexcept {
                 float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
                 block_norm_fn()(xn, pf_h_ + static_cast<size_t>(b) * d_m, lb.attn_norm_f32, d_m, hp_.rms_eps);
                 if (trace::wants(base_pos + b)) {
@@ -3362,6 +3380,12 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 if (q80_s && need_qkv_q80) {
                     kernels_.quantize_q8_0(xn, pf_q80_ + static_cast<size_t>(b) * q80_s, d_m, nullptr);
                 }
+            };
+            // had_buf_ is shared scratch: only parallelize when Hadamard is off.
+            if (par_prep && !(lb.wq.hadamard_fwd && hp_.hadamard.enabled)) {
+                parallel_for_tokens(pool_, B, prep_qkv_token);
+            } else {
+                for (uint32_t b = 0; b < B; ++b) prep_qkv_token(b);
             }
             PHASE_END(pf_prep_ns); }
 
@@ -3373,7 +3397,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             PHASE_END(pf_qkv_ns);
 
             PHASE_BEGIN(pf_attn_prep_ns);
-            for (uint32_t b = 0; b < B; ++b) {
+            auto attn_prep_token = [&](uint32_t b) noexcept {
                 float* qb_raw = pf_q_ + static_cast<size_t>(b) * q_stride;
                 float* kb     = pf_k_ + static_cast<size_t>(b) * k_dim;
                 float* vb     = pf_v_ + static_cast<size_t>(b) * v_dim;
@@ -3444,6 +3468,13 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                     trace::tensor("k_post_rope", l, kb, hp_.n_kv_heads * kd, base_pos + b);
                     trace::tensor("v_pre_kv", l, vb, hp_.n_kv_heads * vd, base_pos + b);
                 }
+            };
+            // Interleaved-gate de-interleave compacts token b's raw slot over
+            // token b/2's raw slot, so it must run serially in ascending order.
+            if (par_prep && !lb.wq_has_interleaved_gate) {
+                parallel_for_tokens(pool_, B, attn_prep_token);
+            } else {
+                for (uint32_t b = 0; b < B; ++b) attn_prep_token(b);
             }
             PHASE_END(pf_attn_prep_ns);
 
@@ -3457,10 +3488,19 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             // over the (B x n_heads) tile space. Per-(token,head) math is
             // identical to the single-token path (same accumulation order);
             // only the dispatch granularity changed.
-            for (uint32_t b = 0; b < B; ++b) {
+            //
+            // store_kv for distinct seq_pos writes disjoint ring slots when
+            // cap >= B (ring_pos = seq_pos % cap) and disjoint exact-island
+            // slots (B <= kExactLocalRing), so it can run on the pool too.
+            auto store_kv_token = [&](uint32_t b) noexcept {
                 kv_.store_kv(l, base_pos + b,
                              pf_k_ + static_cast<size_t>(b) * k_dim,
                              pf_v_ + static_cast<size_t>(b) * v_dim);
+            };
+            if (par_prep && kv_.cap_debug(l) >= B) {
+                parallel_for_tokens(pool_, B, store_kv_token);
+            } else {
+                for (uint32_t b = 0; b < B; ++b) store_kv_token(b);
             }
             PHASE_END(pf_attn_kv_ns); }
             { PHASE_BEGIN(pf_attn_sd_ns);
@@ -3494,11 +3534,11 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
             const uint32_t ao_q8k  = (ao_dim % QK_K == 0) ? (ao_dim / QK_K) : 0u;
             const uint32_t ao_q80  = (ao_dim % QK8_0 == 0) ? (ao_dim / QK8_0) : 0u;
             { PHASE_BEGIN(pf_prep_ns);
-            for (uint32_t b = 0; b < B; ++b) {
+            auto prep_wo_token = [&](uint32_t b) noexcept {
                 float* aob = pf_attn_out_ + static_cast<size_t>(b) * ao_dim;
                 if (lb.wo.hadamard_fwd && hp_.hadamard.enabled) {
                     prism_fwht_forward(aob, had_buf_, ao_dim, hp_.hadamard.block_size,
-                                       hp_.hadamard.find_signs(ao_dim));
+                                        hp_.hadamard.find_signs(ao_dim));
                     std::memcpy(aob, had_buf_, ao_dim * sizeof(float));
                 }
                 if (ao_q8k && need_wo_q8k) {
@@ -3507,6 +3547,11 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 if (ao_q80 && need_wo_q80) {
                     kernels_.quantize_q8_0(aob, pf_q80_ + static_cast<size_t>(b) * ao_q80, ao_dim, nullptr);
                 }
+            };
+            if (par_prep && !(lb.wo.hadamard_fwd && hp_.hadamard.enabled)) {
+                parallel_for_tokens(pool_, B, prep_wo_token);
+            } else {
+                for (uint32_t b = 0; b < B; ++b) prep_wo_token(b);
             }
             PHASE_END(pf_prep_ns); }
 
@@ -3572,7 +3617,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                 const uint32_t dm_q80      = (d_m % QK8_0 == 0) ? (d_m / QK8_0) : 0u;
 
                 { PHASE_BEGIN(pf_prep_ns);
-                for (uint32_t b = 0; b < B; ++b) {
+                auto prep_ffn_token = [&](uint32_t b) noexcept {
                     float* xn = pf_ffn_in_ + static_cast<size_t>(b) * d_m;
                     block_norm_fn()(xn, pf_h_ + static_cast<size_t>(b) * d_m, eff_lb.ffn_norm_f32, d_m, hp_.rms_eps);
                     if (eff_lb.w_up.hadamard_fwd && hp_.hadamard.enabled) {
@@ -3585,6 +3630,11 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                     if (dm_q80 && need_up_q80) {
                         kernels_.quantize_q8_0(xn, pf_q80_ + static_cast<size_t>(b) * dm_q80, d_m, nullptr);
                     }
+                };
+                if (par_prep && !(eff_lb.w_up.hadamard_fwd && hp_.hadamard.enabled)) {
+                    parallel_for_tokens(pool_, B, prep_ffn_token);
+                } else {
+                    for (uint32_t b = 0; b < B; ++b) prep_ffn_token(b);
                 }
                 PHASE_END(pf_prep_ns); }
 
@@ -3606,7 +3656,7 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
 
                 { PHASE_BEGIN(pf_prep_ns);
                 { PHASE_BEGIN(pf_ffn_midq_ns);
-                for (uint32_t b = 0; b < B; ++b) {
+                auto prep_midq_token = [&](uint32_t b) noexcept {
                     float* mid_b = pf_ffn_gate_ + static_cast<size_t>(b) * n_ff;
                     // BitNet b1.58: RMSNorm over the FFN activation before w_down.
                     if (eff_lb.ffn_sub_norm_f32) {
@@ -3625,7 +3675,14 @@ void MokshaEngine::run_prefill_chunk_batched(const int32_t* chunk_tokens, uint32
                         kernels_.quantize_q8_0(mid_b, pf_q80_ + static_cast<size_t>(b) * ff_q80, n_ff,
                                                (use_skip && !need_dn_q8k) ? &zmasks[b] : nullptr);
                     }
-                    if (use_skip) {
+                };
+                if (par_prep && !(eff_lb.w_down.hadamard_fwd && hp_.hadamard.enabled)) {
+                    parallel_for_tokens(pool_, B, prep_midq_token);
+                } else {
+                    for (uint32_t b = 0; b < B; ++b) prep_midq_token(b);
+                }
+                if (use_skip) {
+                    for (uint32_t b = 0; b < B; ++b) {
                         stats_.ard_panels_total += n_panels;
                         for (uint32_t p = 0; p < n_panels; ++p) {
                             stats_.ard_panels_omitted += ((zmasks[b] >> p) & 1ULL);
