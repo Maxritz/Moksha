@@ -1800,3 +1800,9 @@ Rejected experiments (not kept):
   extreme run-to-run variance on this host, not reproduceable. Reverted.
 - Reverse tile dispatch order (largest token tiles first): attn_batch -0.6%
   (noise). Reverted.
+- Q2_K batch replacing `madd(ones) + mullo_epi32` with a single
+  `madd_epi16(scale16)` (exact integer math): paired A/B +0.6% and -5.5%
+  across two shapes (noise; this host's 12T numbers swing by +/-20% between
+  runs). Reverted.
+- IQ2_XXS four-token blocking: probe 2048x2048 / 3072x1024 within noise
+  (+/-5%). Reverted.
