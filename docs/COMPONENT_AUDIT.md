@@ -1610,3 +1610,23 @@ Measured (s1-mini IQ3_M, 12T, seed 42):
 - ctest 51/51, gateA PASS, selfcheck ALL PASS, test_iq PASS, Gate BN 29/29,
   Gate P3 22/22, Gate BF 4/4, KV encode parity PASS, Gate RR PASS,
   test_prefill_tile PASS, test_pf_math PASS, pf_compare verify PASS.
+
+#### 14.38 addendum - experiments tried and rejected (not kept)
+
+- dot8_packed unrolling over the 4 blocks (fixed NB template): 24.89 vs 25.23 ns/key
+  - noise, not kept.
+- 16-row packed tile (16 queries per K/V decode): 13.48 ns/attend vs 12.65 ns for
+  8 rows (Row[16] = ~37 KB exceeds 32 KB L1) - rejected.
+- Single-token decode fast path (inline dot1/madd1_roto4 + precomputed q_dq in
+  KvCache::attention_decode and the generic batch head_fn): microbench was faster
+  (13.01 -> 10.87 ns/attend) but the engine read_out phase got slower
+  (82.9 -> 88.4 ms per 20 decode steps at 512 ctx); the inlined lambdas increased
+  register pressure/spills. Reverted.
+- IQ3_S x4 replacing the separate sign[8] array with xor/sub directly on sgn[8]:
+  no measurable change on the GEMM probe (mixed +/-3%), reverted.
+- Q4_K batch dropping the sc_v[8] YMM array (broadcast scale from sc[] inside the
+  loop): probe results mixed/noisy (e.g. 1024x1024 tile32 436/431/452 ->
+  486/484/443 GF/s; 1024x2048 tile32 442/539/512 -> 403/504/477), no clear win,
+  reverted.
+- 1443? no.
+x
